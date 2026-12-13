@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="besting-bg" x1="48" y1="36" x2="464" y2="476" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#10B981" />
+      <stop offset="52%" stop-color="#059669" />
+      <stop offset="100%" stop-color="#022C22" />
+    </linearGradient>
+    <radialGradient id="besting-glow" cx="35%" cy="28%" r="65%">
+      <stop offset="0%" stop-color="#6EE7B7" stop-opacity="0.32" />
+      <stop offset="100%" stop-color="#022C22" stop-opacity="0" />
+    </radialGradient>
+    <filter id="besting-shadow" x="80" y="90" width="352" height="352" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#022C22" flood-opacity="0.34" />
+    </filter>
+  </defs>
+  <!-- macOS Sequoia squircle -->
+  <rect x="24" y="24" width="464" height="464" rx="108" fill="url(#besting-bg)" />
+  <rect x="24" y="24" width="464" height="464" rx="108" fill="url(#besting-glow)" />
+  <rect x="25.5" y="25.5" width="461" height="461" rx="106.5" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="3" />
+  <!-- Subtle HQ translucent inner ring -->
+  <circle cx="256" cy="256" r="158" stroke="#FFFFFF" stroke-opacity="0.18" stroke-width="10" />
+  <!-- Precision shield-bracket + bold verification checkmark -->
+  <g filter="url(#besting-shadow)">
+    <path
+      d="M256 122 L352 162 V246 C352 312 310 364 256 388 C202 364 160 312 160 246 V162 L256 122 Z"
+      stroke="#FFFFFF"
+      stroke-width="22"
+      stroke-linejoin="round"
+      stroke-linecap="round"
+      fill="#FFFFFF"
+      fill-opacity="0.12"
+    />
+    <path
+      d="M210 256 L244 290 L312 214"
+      stroke="#FFFFFF"
+      stroke-width="28"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+  </g>
+</svg>

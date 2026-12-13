@@ -1,0 +1,11 @@
+{
+  "name": "@besting/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Pure native macOS desktop app for Besting built with stx and Craft (AppKit + zig-js, zero WebView).",
+  "license": "MIT",
+  "dependencies": {
+    "besting": "workspace:*"
+  }
+}
