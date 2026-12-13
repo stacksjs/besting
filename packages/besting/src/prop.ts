@@ -166,3 +166,103 @@ export async function forAll<T>(
     )
   }
 }
+
+// =============================================================================
+// Model-Based State-Machine Testing (`stateMachine`)
+// =============================================================================
+
+export interface StateMachineCommand<Model, Real> {
+  name: string
+  check?: (model: Model) => boolean
+  run: (model: Model, real: Real) => void | Promise<void>
+}
+
+export interface StateMachineOptions<Model, Real> {
+  initialModel: () => Model
+  initialReal: () => Real | Promise<Real>
+  commands: (rand: () => number, model: Model) => StateMachineCommand<Model, Real>[]
+  runs?: number
+  maxSteps?: number
+  seed?: number
+  teardown?: (real: Real) => void | Promise<void>
+}
+
+/**
+ * Model-based stateful property testing: generates random command sequences,
+ * runs them against a reference model and real system, and shrinks any failure
+ * to the shortest failing command sequence.
+ */
+export async function stateMachine<Model, Real>(options: StateMachineOptions<Model, Real>): Promise<void> {
+  const runs = options.runs ?? 40
+  const maxSteps = options.maxSteps ?? 20
+  const seed = options.seed ?? Date.now()
+  const rand = createSeededRandom(seed)
+
+  const replaySequence = async (cmds: StateMachineCommand<Model, Real>[]): Promise<Error | null> => {
+    const model = options.initialModel()
+    const real = await options.initialReal()
+    try {
+      for (const cmd of cmds) {
+        if (cmd.check && !cmd.check(model))
+          continue
+        await cmd.run(model, real)
+      }
+      return null
+    }
+    catch (err) {
+      return err instanceof Error ? err : new Error(String(err))
+    }
+    finally {
+      await options.teardown?.(real)
+    }
+  }
+
+  for (let r = 0; r < runs; r++) {
+    const model = options.initialModel()
+    const real = await options.initialReal()
+    const trace: StateMachineCommand<Model, Real>[] = []
+    let failure: Error | null = null
+
+    try {
+      const steps = Math.max(1, Math.floor(rand() * maxSteps) + 1)
+      for (let s = 0; s < steps; s++) {
+        const available = options.commands(rand, model).filter(c => !c.check || c.check(model))
+        if (available.length === 0)
+          break
+        const chosen = available[Math.floor(rand() * available.length)]
+        trace.push(chosen)
+        await chosen.run(model, real)
+      }
+    }
+    catch (err) {
+      failure = err instanceof Error ? err : new Error(String(err))
+    }
+    finally {
+      await options.teardown?.(real)
+    }
+
+    if (!failure)
+      continue
+
+    // Shrink trace by trying to drop individual commands while keeping failure reproducible
+    let minimal = [...trace]
+    let improved = true
+    while (improved && minimal.length > 1) {
+      improved = false
+      for (let idx = 0; idx < minimal.length; idx++) {
+        const candidate = minimal.filter((_, i) => i !== idx)
+        const err = await replaySequence(candidate)
+        if (err) {
+          minimal = candidate
+          failure = err
+          improved = true
+          break
+        }
+      }
+    }
+
+    throw new Error(
+      `StateMachine failed on run #${r + 1} (seed=${seed}) with minimal sequence [${minimal.map(c => c.name).join(' -> ')}]: ${failure.message}`,
+    )
+  }
+}

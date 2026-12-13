@@ -63,23 +63,42 @@ export function validateConfig(cfg: BestingConfig): string[] {
   return errors
 }
 
+export interface ResolveConfigOptions {
+  /** Explicit path to a config file (e.g. from `--config path/to/besting.config.ts`). */
+  configFile?: string
+  /** Set to `'fallback'` to recover from syntax errors in config files (default: `'throw'`). */
+  errorPolicy?: 'fallback' | 'throw'
+}
+
 /**
  * Lazily load `besting.config.*` (and `BESTING_*` env vars) via `bunfig`
- * from `cwd` (defaults to `process.cwd()`). Avoids top-level `await` on import.
+ * from `cwd` (defaults to `process.cwd()`). Uses `errorPolicy: 'throw'` by
+ * default so syntax/validation errors in `besting.config.ts` surface loudly.
  */
 export async function resolveConfig(
   cwd: string = process.cwd(),
   overrides: Partial<BestingConfig> = {},
+  options: ResolveConfigOptions = {},
 ): Promise<BestingConfig> {
-  const loaded = await loadBunfigConfig<BestingConfig>({
-    name: 'besting',
-    cwd: resolve(cwd),
-    defaultConfig,
-    validate: (cfg: BestingConfig) => {
-      const errs = validateConfig(cfg)
-      return errs.length > 0 ? errs : undefined
-    },
-  })
+  let loaded: Partial<BestingConfig>
+  if (options.configFile) {
+    const absFile = resolve(cwd, options.configFile)
+    const mod = await import(absFile) as { default?: Partial<BestingConfig> }
+    loaded = mod.default ?? (mod as Partial<BestingConfig>)
+  }
+  else {
+    const bunfigOpts = {
+      name: 'besting',
+      cwd: resolve(cwd),
+      defaultConfig,
+      errorPolicy: options.errorPolicy ?? 'throw',
+      validate: (cfg: BestingConfig) => {
+        const errs = validateConfig(cfg)
+        return errs.length > 0 ? errs : undefined
+      },
+    }
+    loaded = await loadBunfigConfig<BestingConfig>(bunfigOpts as Parameters<typeof loadBunfigConfig<BestingConfig>>[0])
+  }
 
   const merged = loadConfig({
     ...loaded,
@@ -91,6 +110,20 @@ export async function resolveConfig(
     throw new Error(`Invalid besting configuration:\n  - ${errs.join('\n  - ')}`)
 
   return merged
+}
+
+/**
+ * Run a test callback with a validated BestingConfig merged over defaults.
+ */
+export async function withConfig<T>(
+  overrides: Partial<BestingConfig>,
+  fn: (cfg: BestingConfig) => T | Promise<T>,
+): Promise<T> {
+  const merged = loadConfig(overrides)
+  const errs = validateConfig(merged)
+  if (errs.length > 0)
+    throw new Error(`Invalid besting configuration:\n  - ${errs.join('\n  - ')}`)
+  return await fn(merged)
 }
 
 /**

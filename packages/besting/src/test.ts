@@ -341,8 +341,34 @@ export interface BestingExpect {
   objectContaining: typeof bunExpect.objectContaining
   stringContaining: typeof bunExpect.stringContaining
   stringMatching: typeof bunExpect.stringMatching
-  hasAssertions: typeof bunExpect.hasAssertions
-  assertions: typeof bunExpect.assertions
+  closeTo: typeof bunExpect.closeTo
+  uuid: () => ReturnType<typeof bunExpect.stringMatching>
+  ulid: () => ReturnType<typeof bunExpect.stringMatching>
+  email: () => ReturnType<typeof bunExpect.stringMatching>
+  isoDate: () => ReturnType<typeof bunExpect.stringMatching>
+  hasAssertions: () => void
+  assertions: (count: number) => void
+}
+
+let activeAssertionCount = 0
+let expectedAssertionCount: number | null = null
+let requireAnyAssertion = false
+
+export function resetAssertionTracking(): void {
+  activeAssertionCount = 0
+  expectedAssertionCount = null
+  requireAnyAssertion = false
+}
+
+export function verifyAssertionTracking(): void {
+  const actual = activeAssertionCount
+  const expected = expectedAssertionCount
+  const needAny = requireAnyAssertion
+  resetAssertionTracking()
+  if (expected !== null && actual !== expected)
+    throw new Error(`Expected ${expected} assertion(s) to be called, but received ${actual}.`)
+  if (needAny && actual < 1)
+    throw new Error(`Expected at least 1 assertion to be called, but received 0.`)
 }
 
 function createExpectInstance<T>(
@@ -365,6 +391,7 @@ function createExpectInstance<T>(
   }
 
   const check = (condition: boolean, posMsg: string, negMsg: string): CustomMatchers<T> => {
+    activeAssertionCount++
     const passed = isNegated ? !condition : condition
     if (!passed)
       fail(isNegated ? negMsg : posMsg)
@@ -372,6 +399,7 @@ function createExpectInstance<T>(
   }
 
   const runBunMatcher = (prop: string, args: any[]): CustomMatchers<T> => {
+    activeAssertionCount++
     const base = isNegated ? (bunExpect(value) as any).not : (bunExpect(value) as any)
     try {
       base[prop](...args)
@@ -820,8 +848,17 @@ export const expect: BestingExpect = Object.assign(
     objectContaining: bunExpect.objectContaining,
     stringContaining: bunExpect.stringContaining,
     stringMatching: bunExpect.stringMatching,
-    hasAssertions: bunExpect.hasAssertions,
-    assertions: bunExpect.assertions,
+    closeTo: bunExpect.closeTo,
+    uuid: () => bunExpect.stringMatching(UUID_RE),
+    ulid: () => bunExpect.stringMatching(ULID_RE),
+    email: () => bunExpect.stringMatching(EMAIL_RE),
+    isoDate: () => bunExpect.stringMatching(ISO_DATE_RE),
+    hasAssertions: (): void => {
+      requireAnyAssertion = true
+    },
+    assertions: (count: number): void => {
+      expectedAssertionCount = count
+    },
   },
 )
 
@@ -978,7 +1015,13 @@ export interface BestingTestFn<F extends Record<string, unknown> = Record<string
   only: typeof bunTest.only
   todo: typeof bunTest.todo
   each: typeof bunTest.each
+  concurrent: typeof bunTest.concurrent
   with: <Row>(rows: string | DatasetInput<Row>) => (name: string, fn: (row: Row, ctx: F) => void | Promise<void>) => void
+  matrix: <T extends Record<string, readonly unknown[]>>(
+    factors: T,
+    name: string,
+    fn: (row: { [K in keyof T]: T[K][number] }, ctx: F) => void | Promise<void>,
+  ) => void
   extend: <Extra extends Record<string, unknown>>(fixtures: FixtureDefinitions<Extra, F>) => BestingTestFn<F & Extra>
 }
 
@@ -1004,6 +1047,7 @@ function createTestFunction<F extends Record<string, unknown>>(
 
       for (let attempt = 1; attempt <= totalAttempts; attempt++) {
         resetSoftErrors()
+        resetAssertionTracking()
         try {
           await runWithTimeout(async () => {
             if (Object.keys(fixtures).length > 0) {
@@ -1015,15 +1059,18 @@ function createTestFunction<F extends Record<string, unknown>>(
               await (fn as (...a: any[]) => void | Promise<void>)(...extraArgs)
             }
             flushSoftErrors()
+            verifyAssertionTracking()
           }, meta.timeoutMs)
           return
         }
         catch (err) {
+          resetAssertionTracking()
           lastError = err
           if (attempt < totalAttempts && meta.retryDelayMs > 0)
             await sleep(meta.retryDelayMs)
         }
         finally {
+          resetAssertionTracking()
           await runTestCleanups()
         }
       }
@@ -1133,23 +1180,62 @@ function createTestFunction<F extends Record<string, unknown>>(
     only: bunTest.only,
     todo: bunTest.todo,
     each: bunTest.each,
+    concurrent: bunTest.concurrent,
     with: <Row>(rows: string | DatasetInput<Row>) => {
       return (name: string, fn: (row: Row, ctx: F) => void | Promise<void>): void => {
         const cases = normalizeDataset(rows)
         for (const entry of cases) {
           bunIt(`${name} [${entry.label}]`, async () => {
             resetSoftErrors()
+            resetAssertionTracking()
+            try {
+              if (Object.keys(fixtures).length > 0) {
+                await executeWithFixtures<F>(fixtures, async (ctx) => {
+                  await fn(entry.value as Row, ctx)
+                })
+              }
+              else {
+                await fn(entry.value as Row, {} as F)
+              }
+              flushSoftErrors()
+              verifyAssertionTracking()
+            }
+            finally {
+              resetAssertionTracking()
+              await runTestCleanups()
+            }
+          })
+        }
+      }
+    },
+    matrix: <T extends Record<string, readonly unknown[]>>(
+      factors: T,
+      name: string,
+      fn: (row: { [K in keyof T]: T[K][number] }, ctx: F) => void | Promise<void>,
+    ): void => {
+      const rows = cartesian(factors)
+      for (const row of rows) {
+        const label = Object.entries(row).map(([k, v]) => `${k}=${String(v)}`).join(', ')
+        bunIt(`${name} [${label}]`, async () => {
+          resetSoftErrors()
+          resetAssertionTracking()
+          try {
             if (Object.keys(fixtures).length > 0) {
               await executeWithFixtures<F>(fixtures, async (ctx) => {
-                await fn(entry.value as Row, ctx)
+                await fn(row, ctx)
               })
             }
             else {
-              await fn(entry.value as Row, {} as F)
+              await fn(row, {} as F)
             }
             flushSoftErrors()
-          })
-        }
+            verifyAssertionTracking()
+          }
+          finally {
+            resetAssertionTracking()
+            await runTestCleanups()
+          }
+        })
       }
     },
     extend: <Extra extends Record<string, unknown>>(
