@@ -7,6 +7,7 @@
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 import process from 'node:process'
+import { assertJsonSnapshot, type SnapshotOptions } from './snapshots'
 
 export interface ArchViolation {
   file: string
@@ -24,6 +25,7 @@ export interface ArchRuleBuilder {
   expectNoCircularDependencies: () => ArchRuleBuilder
   expectFileNamesToMatch: (pattern: RegExp) => ArchRuleBuilder
   expectMaxLines: (limit: number) => ArchRuleBuilder
+  assertPackageExportsSnapshot: (packageJsonPath?: string, snapshotName?: string, options?: SnapshotOptions) => void
   check: () => ArchViolation[]
   assert: () => void
 }
@@ -221,6 +223,18 @@ export function arch(name: string): ArchRuleBuilder {
         return violations
       })
       return builder
+    },
+    assertPackageExportsSnapshot: (packageJsonPath: string = 'package.json', snapshotName?: string, options?: SnapshotOptions) => {
+      const fullPath = path.resolve(cwd, packageJsonPath)
+      if (!fs.existsSync(fullPath))
+        throw new Error(`package.json not found for exports snapshot: ${fullPath}`)
+      const pkg = JSON.parse(fs.readFileSync(fullPath, 'utf8')) as { name?: string, exports?: unknown, bin?: unknown }
+      const snap = {
+        name: pkg.name ?? name,
+        exports: pkg.exports ?? null,
+        bin: pkg.bin ?? null,
+      }
+      assertJsonSnapshot(snap, snapshotName ?? `${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-exports`, options)
     },
     check: () => {
       const files = collectFiles()

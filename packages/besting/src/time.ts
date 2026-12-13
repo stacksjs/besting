@@ -1,10 +1,12 @@
 /**
- * Expressive Clock & Time-Travel Testing Utilities
+ * Expressive Clock, Time Travel & Deterministic Fake Timers (`besting/time`)
  *
- * Built on Bun's native `setSystemTime()` with automatic `afterEach` restoration,
- * fluent `clock.travel(5).days()` syntax, and scoped `withFrozen()` helpers.
+ * Combines Bun's `setSystemTime()` with deterministic virtual `setTimeout`,
+ * `setInterval`, and `requestAnimationFrame` advancement (`clock.useFakeTimers()`,
+ * `clock.advanceBy(ms)`, `clock.runAllTimers()`) + automatic `afterEach` restore.
  */
 import { afterEach, beforeEach, setSystemTime } from 'bun:test'
+import { registerTestCleanup } from './process'
 
 export type TimeLike = Date | string | number
 export type TimeTravelCallback<T> = (now: Date) => T
@@ -37,6 +39,23 @@ export interface ClockController {
   withFrozen: <T>(at: TimeLike, callback: TimeTravelCallback<T>) => T
   now: () => Date
   isFrozen: () => boolean
+  useFakeTimers: (at?: TimeLike) => Date
+  restoreTimers: () => void
+  advanceBy: (ms: number) => Promise<void>
+  advanceToNextTimer: () => Promise<boolean>
+  runAllTimers: (maxIterations?: number) => Promise<number>
+  pendingTimersCount: () => number
+  areTimersFake: () => boolean
+}
+
+interface ScheduledTimer {
+  id: number
+  kind: 'timeout' | 'interval' | 'raf'
+  callback: (...args: any[]) => unknown
+  args: unknown[]
+  delayMs: number
+  dueAt: number
+  cleared: boolean
 }
 
 interface TimeState {
@@ -44,6 +63,18 @@ interface TimeState {
   frozenAt: Date | null
   inTest: boolean
   modifiedInTest: boolean
+  fakeTimersActive: boolean
+  virtualNow: number
+  nextTimerId: number
+  timers: Map<number, ScheduledTimer>
+  origSetTimeout: typeof globalThis.setTimeout | null
+  origClearTimeout: typeof globalThis.clearTimeout | null
+  origSetInterval: typeof globalThis.setInterval | null
+  origClearInterval: typeof globalThis.clearInterval | null
+  // eslint-disable-next-line pickier/no-unused-vars
+  origRaf: ((cb: FrameRequestCallback) => number) | null
+  // eslint-disable-next-line pickier/no-unused-vars
+  origCancelRaf: ((id: number) => void) | null
 }
 
 const state: TimeState = {
@@ -51,6 +82,16 @@ const state: TimeState = {
   frozenAt: null,
   inTest: false,
   modifiedInTest: false,
+  fakeTimersActive: false,
+  virtualNow: Date.now(),
+  nextTimerId: 1,
+  timers: new Map(),
+  origSetTimeout: null,
+  origClearTimeout: null,
+  origSetInterval: null,
+  origClearInterval: null,
+  origRaf: null,
+  origCancelRaf: null,
 }
 
 function toDate(at: TimeLike): Date {
@@ -64,8 +105,10 @@ function applyClock(target: Date): Date {
   setSystemTime(target)
   state.frozen = true
   state.frozenAt = new Date(target.getTime())
+  state.virtualNow = target.getTime()
   if (state.inTest)
     state.modifiedInTest = true
+  registerTestCleanup(() => travelBack())
   return new Date(target.getTime())
 }
 
@@ -80,6 +123,7 @@ function runWithClock<T>(target: Date, callback: TimeTravelCallback<T>): T {
       setSystemTime(prevAt)
       state.frozen = true
       state.frozenAt = prevAt
+      state.virtualNow = prevAt.getTime()
     }
     else {
       setSystemTime()
@@ -116,6 +160,165 @@ function addMonths(base: Date, months: number): Date {
   return result
 }
 
+async function flushMicrotasks(): Promise<void> {
+  await Promise.resolve()
+  await Promise.resolve()
+}
+
+export function useFakeTimers(at?: TimeLike): Date {
+  const start = at === undefined ? new Date() : toDate(at)
+  applyClock(start)
+
+  if (state.fakeTimersActive)
+    return new Date(state.virtualNow)
+
+  state.fakeTimersActive = true
+  registerTestCleanup(() => restoreTimers())
+  state.timers.clear()
+  state.origSetTimeout = globalThis.setTimeout
+  state.origClearTimeout = globalThis.clearTimeout
+  state.origSetInterval = globalThis.setInterval
+  state.origClearInterval = globalThis.clearInterval
+  state.origRaf = (globalThis as any).requestAnimationFrame ?? null
+  state.origCancelRaf = (globalThis as any).cancelAnimationFrame ?? null
+
+  const schedule = (kind: 'timeout' | 'interval' | 'raf', cb: (...args: any[]) => unknown, delay: number, args: unknown[]): number => {
+    const id = state.nextTimerId++
+    const safeDelay = Math.max(0, Number(delay) || 0)
+    state.timers.set(id, {
+      id,
+      kind,
+      callback: cb,
+      args,
+      delayMs: kind === 'interval' ? Math.max(1, safeDelay) : safeDelay,
+      dueAt: state.virtualNow + safeDelay,
+      cleared: false,
+    })
+    return id
+  }
+
+  const g = globalThis as Record<string, any>
+  g.setTimeout = (cb: (...args: any[]) => unknown, delay: number = 0, ...args: unknown[]): number =>
+    schedule('timeout', cb, delay, args)
+  g.clearTimeout = (id?: number): void => {
+    if (id !== undefined) {
+      const t = state.timers.get(Number(id))
+      if (t) {
+        t.cleared = true
+        state.timers.delete(Number(id))
+      }
+    }
+  }
+  g.setInterval = (cb: (...args: any[]) => unknown, delay: number = 0, ...args: unknown[]): number =>
+    schedule('interval', cb, delay, args)
+  g.clearInterval = (id?: number): void => {
+    g.clearTimeout(id)
+  }
+  g.requestAnimationFrame = (cb: (ts: number) => void): number =>
+    schedule('raf', () => cb(state.virtualNow), 16, [])
+  g.cancelAnimationFrame = (id?: number): void => {
+    g.clearTimeout(id)
+  }
+
+  return new Date(state.virtualNow)
+}
+
+export function restoreTimers(): void {
+  if (!state.fakeTimersActive)
+    return
+  state.fakeTimersActive = false
+  state.timers.clear()
+  if (state.origSetTimeout)
+    globalThis.setTimeout = state.origSetTimeout
+  if (state.origClearTimeout)
+    globalThis.clearTimeout = state.origClearTimeout
+  if (state.origSetInterval)
+    globalThis.setInterval = state.origSetInterval
+  if (state.origClearInterval)
+    globalThis.clearInterval = state.origClearInterval
+  if (state.origRaf)
+    (globalThis as any).requestAnimationFrame = state.origRaf
+  else
+    delete (globalThis as any).requestAnimationFrame
+  if (state.origCancelRaf)
+    (globalThis as any).cancelAnimationFrame = state.origCancelRaf
+  else
+    delete (globalThis as any).cancelAnimationFrame
+
+  state.origSetTimeout = null
+  state.origClearTimeout = null
+  state.origSetInterval = null
+  state.origClearInterval = null
+  state.origRaf = null
+  state.origCancelRaf = null
+}
+
+function nextDueTimer(untilMs: number): ScheduledTimer | null {
+  let earliest: ScheduledTimer | null = null
+  for (const timer of state.timers.values()) {
+    if (timer.cleared || timer.dueAt > untilMs)
+      continue
+    if (!earliest || timer.dueAt < earliest.dueAt || (timer.dueAt === earliest.dueAt && timer.id < earliest.id))
+      earliest = timer
+  }
+  return earliest
+}
+
+async function fireTimer(timer: ScheduledTimer): Promise<void> {
+  state.virtualNow = timer.dueAt
+  applyClock(new Date(state.virtualNow))
+
+  if (timer.kind === 'interval') {
+    timer.dueAt += timer.delayMs
+  }
+  else {
+    state.timers.delete(timer.id)
+  }
+
+  await timer.callback(...timer.args)
+  await flushMicrotasks()
+}
+
+export async function advanceTimersByTime(ms: number): Promise<void> {
+  if (!state.fakeTimersActive)
+    throw new Error('Call clock.useFakeTimers() before clock.advanceBy().')
+  const target = state.virtualNow + Math.max(0, ms)
+  let guard = 0
+  while (guard++ < 10_000) {
+    const due = nextDueTimer(target)
+    if (!due)
+      break
+    await fireTimer(due)
+  }
+  state.virtualNow = target
+  applyClock(new Date(state.virtualNow))
+  await flushMicrotasks()
+}
+
+export async function advanceToNextTimer(): Promise<boolean> {
+  if (!state.fakeTimersActive)
+    throw new Error('Call clock.useFakeTimers() before clock.advanceToNextTimer().')
+  const due = nextDueTimer(Number.POSITIVE_INFINITY)
+  if (!due)
+    return false
+  await fireTimer(due)
+  return true
+}
+
+export async function runAllTimers(maxIterations: number = 1000): Promise<number> {
+  if (!state.fakeTimersActive)
+    throw new Error('Call clock.useFakeTimers() before clock.runAllTimers().')
+  let fired = 0
+  while (fired < maxIterations) {
+    const due = nextDueTimer(Number.POSITIVE_INFINITY)
+    if (!due)
+      return fired
+    await fireTimer(due)
+    fired++
+  }
+  throw new Error(`clock.runAllTimers() exceeded ${maxIterations} iterations (likely an uncleared setInterval).`)
+}
+
 // eslint-disable-next-line pickier/no-unused-vars
 export function freezeTime(at?: TimeLike): Date
 // eslint-disable-next-line pickier/no-unused-vars
@@ -140,7 +343,9 @@ export function freezeSecond(at?: TimeLike): Date {
   return applyClock(target)
 }
 
+// eslint-disable-next-line pickier/no-unused-vars
 export function travelTo(at: TimeLike): Date
+// eslint-disable-next-line pickier/no-unused-vars
 export function travelTo<T>(at: TimeLike, callback: TimeTravelCallback<T>): T
 export function travelTo<T>(at: TimeLike, callback?: TimeTravelCallback<T>): Date | T {
   const target = toDate(at)
@@ -164,6 +369,7 @@ export function travel(amount: number): TimeTravelBuilder {
 }
 
 export function travelBack(): void {
+  restoreTimers()
   setSystemTime()
   state.frozen = false
   state.frozenAt = null
@@ -184,6 +390,13 @@ export const clock: ClockController = {
   withFrozen: <T>(at: TimeLike, callback: TimeTravelCallback<T>): T => runWithClock(toDate(at), callback),
   now: () => new Date(),
   isFrozen: () => state.frozen,
+  useFakeTimers,
+  restoreTimers,
+  advanceBy: advanceTimersByTime,
+  advanceToNextTimer,
+  runAllTimers,
+  pendingTimersCount: () => state.timers.size,
+  areTimersFake: () => state.fakeTimersActive,
 }
 
 try {
@@ -193,7 +406,7 @@ try {
   })
   afterEach(() => {
     state.inTest = false
-    if (state.modifiedInTest)
+    if (state.modifiedInTest || state.fakeTimersActive)
       travelBack()
   })
 }

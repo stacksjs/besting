@@ -18,7 +18,8 @@ import {
   spyOn,
 } from 'bun:test'
 import process from 'node:process'
-import { sleep } from './process'
+import { formatErrorWithFrame } from './diff'
+import { runTestCleanups, sleep } from './process'
 
 export { afterAll, afterEach, beforeAll, beforeEach, describe, mock, setSystemTime, spyOn }
 export { expectTypeOf, type TypeAssertion } from './type-assertions'
@@ -353,7 +354,9 @@ function createExpectInstance<T>(
   let customMessage = initialMessage
 
   const fail = (defaultMsg: string): void => {
-    const err = new Error(customMessage ? `${customMessage}\n  ${defaultMsg}` : defaultMsg)
+    const baseMsg = customMessage ? `${customMessage}\n  ${defaultMsg}` : defaultMsg
+    const err = new Error(baseMsg)
+    err.message = formatErrorWithFrame(baseMsg, err.stack)
     if (softMode) {
       activeSoftErrors.push(err)
       return
@@ -1019,6 +1022,9 @@ function createTestFunction<F extends Record<string, unknown>>(
           lastError = err
           if (attempt < totalAttempts && meta.retryDelayMs > 0)
             await sleep(meta.retryDelayMs)
+        }
+        finally {
+          await runTestCleanups()
         }
       }
 

@@ -14,6 +14,28 @@ export function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms))
 }
 
+const perTestCleanups = new Set<() => void | Promise<void>>()
+
+/** Register a cleanup hook that runs automatically in `finally` at the end of every Besting test. */
+export function registerTestCleanup(fn: () => void | Promise<void>): () => void {
+  perTestCleanups.add(fn)
+  return () => {
+    perTestCleanups.delete(fn)
+  }
+}
+
+/** Drain and execute all registered per-test cleanup hooks. */
+export async function runTestCleanups(): Promise<void> {
+  const fns = [...perTestCleanups]
+  perTestCleanups.clear()
+  for (const fn of fns) {
+    try {
+      await fn()
+    }
+    catch {}
+  }
+}
+
 /**
  * Terminate an entire process group on POSIX (falling back to direct PID),
  * or terminate the PID on Windows.
