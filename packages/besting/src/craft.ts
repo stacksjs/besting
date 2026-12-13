@@ -7,7 +7,7 @@
  */
 import type { Subprocess } from 'bun'
 import type { VisualSnapshotOptions, VisualSnapshotResult } from './snapshots'
-import { createHash } from 'node:crypto'
+import { createHash, verify as cryptoVerify } from 'node:crypto'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -669,6 +669,37 @@ export class CraftApp implements AsyncDisposable {
     return this
   }
 
+  async setFontScale(scale: number): Promise<this> {
+    await this.runAction({ action: 'fontScale', value: scale }, `setFontScale(${scale})`)
+    return this
+  }
+
+  async setHighContrast(enabled: boolean): Promise<this> {
+    await this.runAction({ action: 'highContrast', value: enabled }, `setHighContrast(${enabled})`)
+    return this
+  }
+
+  async assertResponsive(maxMs: number = 500): Promise<number> {
+    const start = performance.now()
+    await this.runAction({ action: 'ping' }, 'ping')
+    const elapsed = performance.now() - start
+    if (elapsed > maxMs)
+      throw new Error(`Craft main thread hang/slowness detected: ping took ${elapsed.toFixed(1)}ms (budget: ${maxMs}ms).`)
+    return elapsed
+  }
+
+  async assertWindowEventIsolation(
+    isolatedWindow: string,
+    driveOtherWindow: () => Promise<void>,
+  ): Promise<this> {
+    const before = JSON.stringify(this.window(isolatedWindow)?.nodes ?? [])
+    await driveOtherWindow()
+    const after = JSON.stringify(this.window(isolatedWindow)?.nodes ?? [])
+    if (before !== after)
+      throw new Error(`Multi-window event isolation violation: window "${isolatedWindow}" mutated while driving another window.`)
+    return this
+  }
+
   async dragSplit(target: string, position: number, divider: number = 0, windowName: string = 'main'): Promise<number[]> {
     const res = await this.runAction(
       { action: 'split', target, position, divider, window: windowName },
@@ -1213,12 +1244,42 @@ export interface CraftUpdateLifecycleResult {
   stagedPath: string
 }
 
+export interface CraftUpdateFeed {
+  version: string
+  url: string
+  sha256: string
+  signature?: string
+  notes?: string
+}
+
 export interface CraftPackagingHelpers {
   hashArtifact: (artifactPath: string) => { sha256: string, kind: 'file' | 'tree' }
   assertBinarySizeUnder: (artifactPath: string, budget: number | string) => number
   assertMacBundleValid: (appBundlePath: string) => { executable: string, bundleId?: string }
   assertCodeSigned: (artifactPath: string) => Promise<void>
   verifyUpdateLifecycle: (options: CraftUpdateLifecycleOptions) => Promise<CraftUpdateLifecycleResult>
+  assertEntitlements: (artifactOrPlistPath: string, options: { required?: readonly string[], forbidden?: readonly string[] }) => Promise<string[]>
+  assertPrivacyUsageDescriptions: (appBundlePath: string, requiredKeys: readonly string[]) => void
+  assertNoForbiddenDylibs: (binaryPath: string, options?: { forbiddenPatterns?: readonly RegExp[] }) => Promise<string[]>
+  assertUpdateFeedValid: (feedOrPath: string | CraftUpdateFeed, options?: { publicKeyPem?: string, previousVersion?: string }) => CraftUpdateFeed
+}
+
+export interface CraftRendererContractDriver {
+  createWidget: (type: string, props: Record<string, unknown>) => Promise<{ id: string, frame: [number, number, number, number], props: Record<string, unknown> }>
+  updateWidget: (id: string, props: Record<string, unknown>) => Promise<Record<string, unknown>>
+  dispatchEvent: (id: string, event: string) => Promise<boolean>
+}
+
+export interface CraftContractHelpers {
+  verifyRenderer: (
+    rendererName: string,
+    driver: CraftRendererContractDriver,
+    widgets?: ReadonlyArray<{ type: string, props: Record<string, unknown>, update?: Record<string, unknown>, event?: string }>,
+  ) => Promise<{ renderer: string, passedWidgets: number }>
+}
+
+export interface CraftLinuxHelpers {
+  withDisplay: <T>(fn: (ctx: { display: string, env: Record<string, string> }) => Promise<T>, options?: { displayNumber?: number, screen?: string }) => Promise<T>
 }
 
 export interface CraftMobileHelpers {
@@ -1405,6 +1466,183 @@ export const craftPackaging: CraftPackagingHelpers = {
     finally {
       if (ownsDir)
         fs.rmSync(workDir, { recursive: true, force: true })
+    }
+  },
+
+  async assertEntitlements(
+    artifactOrPlistPath: string,
+    options: { required?: readonly string[], forbidden?: readonly string[] },
+  ): Promise<string[]> {
+    const resolved = path.resolve(artifactOrPlistPath)
+    if (!fs.existsSync(resolved))
+      throw new Error(`Entitlements source not found: ${resolved}`)
+    let xml = ''
+    if (resolved.endsWith('.plist') || resolved.endsWith('.xml')) {
+      xml = fs.readFileSync(resolved, 'utf8')
+    }
+    else if (process.platform === 'darwin') {
+      const res = await command('codesign', ['-d', '--entitlements', ':-', resolved]).run()
+      xml = `${res.stdout}\n${res.stderr}`
+    }
+    const keys = Array.from(xml.matchAll(/<key>([^<]+)<\/key>\s*<(true|string|array)/g)).map(m => m[1])
+    const keySet = new Set(keys)
+
+    for (const req of options.required ?? []) {
+      if (!keySet.has(req))
+        throw new Error(`Missing required entitlement "${req}" in ${resolved}. Found: [${keys.join(', ')}]`)
+    }
+    for (const bad of options.forbidden ?? []) {
+      if (keySet.has(bad))
+        throw new Error(`Forbidden entitlement "${bad}" present in ${resolved}!`)
+    }
+    return keys
+  },
+
+  assertPrivacyUsageDescriptions(appBundlePath: string, requiredKeys: readonly string[]): void {
+    const resolved = path.resolve(appBundlePath)
+    const plistPath = resolved.endsWith('Info.plist') ? resolved : path.join(resolved, 'Contents/Info.plist')
+    if (!fs.existsSync(plistPath))
+      throw new Error(`Info.plist not found at ${plistPath}`)
+    const xml = fs.readFileSync(plistPath, 'utf8')
+    for (const key of requiredKeys) {
+      const re = new RegExp(`<key>${key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}</key>\\s*<string>([^<]+)</string>`)
+      const m = re.exec(xml)
+      if (!m || !m[1].trim())
+        throw new Error(`Info.plist at ${plistPath} is missing a non-empty "${key}" privacy usage description.`)
+    }
+  },
+
+  async assertNoForbiddenDylibs(
+    binaryPath: string,
+    options: { forbiddenPatterns?: readonly RegExp[] } = {},
+  ): Promise<string[]> {
+    const resolved = path.resolve(binaryPath)
+    if (!fs.existsSync(resolved))
+      throw new Error(`Binary not found for dylib linkage audit: ${resolved}`)
+    const forbidden = options.forbiddenPatterns ?? [/\/opt\/homebrew\//, /\/usr\/local\/Cellar\//, /\/Users\//]
+
+    let lines: string[] = []
+    if (process.platform === 'darwin') {
+      const res = await command('otool', ['-L', resolved]).run()
+      res.assertSucceeded()
+      lines = res.stdout.split(/\r?\n/).slice(1).map(l => l.trim().split(/\s+/)[0]).filter(Boolean)
+    }
+    else if (process.platform === 'linux') {
+      const res = await command('ldd', [resolved]).run()
+      if (res.exitCode === 0)
+        lines = res.stdout.split(/\r?\n/).map(l => l.trim()).filter(Boolean)
+    }
+
+    const violations: string[] = []
+    for (const lib of lines) {
+      for (const re of forbidden) {
+        if (re.test(lib))
+          violations.push(`${lib} (matched ${re})`)
+      }
+    }
+    if (violations.length > 0)
+      throw new Error(`Forbidden dynamic library linkage in ${resolved}:\n  - ${violations.join('\n  - ')}`)
+
+    return lines
+  },
+
+  assertUpdateFeedValid(
+    feedOrPath: string | CraftUpdateFeed,
+    options: { publicKeyPem?: string, previousVersion?: string } = {},
+  ): CraftUpdateFeed {
+    const feed: CraftUpdateFeed = typeof feedOrPath === 'string'
+      ? JSON.parse(fs.readFileSync(path.resolve(feedOrPath), 'utf8')) as CraftUpdateFeed
+      : feedOrPath
+
+    if (!/^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(feed.version ?? ''))
+      throw new Error(`Invalid semver version in update feed: "${String(feed.version)}"`)
+    if (!/^https?:\/\//.test(feed.url ?? ''))
+      throw new Error(`Invalid update feed download URL: "${String(feed.url)}"`)
+    if (!/^[a-f0-9]{64}$/i.test(feed.sha256 ?? ''))
+      throw new Error(`Invalid SHA-256 checksum in update feed: "${String(feed.sha256)}"`)
+
+    if (options.previousVersion) {
+      const toTuple = (v: string): number[] => v.split('-')[0].split('.').map(n => Number.parseInt(n, 10) || 0)
+      const [a1, a2, a3] = toTuple(feed.version)
+      const [b1, b2, b3] = toTuple(options.previousVersion)
+      const newer = a1 > b1 || (a1 === b1 && a2 > b2) || (a1 === b1 && a2 === b2 && a3 > b3)
+      if (!newer)
+        throw new Error(`Update feed version ${feed.version} is not strictly newer than previous version ${options.previousVersion}.`)
+    }
+
+    if (options.publicKeyPem) {
+      if (!feed.signature)
+        throw new Error('Update feed is missing required cryptographic signature.')
+      const canonical = `${feed.version}:${feed.url}:${feed.sha256}`
+      const ok = cryptoVerify(
+        null,
+        Buffer.from(canonical, 'utf8'),
+        options.publicKeyPem,
+        Buffer.from(feed.signature, 'base64'),
+      )
+      if (!ok)
+        throw new Error('Update feed Ed25519 signature verification failed!')
+    }
+
+    return feed
+  },
+}
+
+export const craftContract: CraftContractHelpers = {
+  async verifyRenderer(
+    rendererName: string,
+    driver: CraftRendererContractDriver,
+    widgets: ReadonlyArray<{ type: string, props: Record<string, unknown>, update?: Record<string, unknown>, event?: string }> = [
+      { type: 'Button', props: { label: 'Click' }, update: { label: 'Clicked' }, event: 'press' },
+      { type: 'TextField', props: { value: 'hello' }, update: { value: 'world' }, event: 'change' },
+    ],
+  ): Promise<{ renderer: string, passedWidgets: number }> {
+    let passedWidgets = 0
+    for (const spec of widgets) {
+      const created = await driver.createWidget(spec.type, spec.props)
+      if (!created.id)
+        throw new Error(`[${rendererName}] createWidget(${spec.type}) returned empty id.`)
+      if (created.frame[2] <= 0 || created.frame[3] <= 0)
+        throw new Error(`[${rendererName}] widget ${spec.type}#${created.id} has non-positive frame ${JSON.stringify(created.frame)}.`)
+      if (spec.update) {
+        const nextProps = await driver.updateWidget(created.id, spec.update)
+        for (const [k, v] of Object.entries(spec.update)) {
+          if (JSON.stringify(nextProps[k]) !== JSON.stringify(v))
+            throw new Error(`[${rendererName}] updateWidget(${spec.type}) did not apply prop "${k}"=${JSON.stringify(v)}.`)
+        }
+      }
+      if (spec.event) {
+        const handled = await driver.dispatchEvent(created.id, spec.event)
+        if (!handled)
+          throw new Error(`[${rendererName}] widget ${spec.type} did not handle event "${spec.event}".`)
+      }
+      passedWidgets++
+    }
+    return { renderer: rendererName, passedWidgets }
+  },
+}
+
+export const craftLinux: CraftLinuxHelpers = {
+  async withDisplay<T>(
+    fn: (ctx: { display: string, env: Record<string, string> }) => Promise<T>,
+    options: { displayNumber?: number, screen?: string } = {},
+  ): Promise<T> {
+    if (process.platform !== 'linux') {
+      const display = process.env.DISPLAY ?? ':0'
+      return await fn({ display, env: { DISPLAY: display } })
+    }
+    const displayNum = options.displayNumber ?? (90 + Math.floor(Math.random() * 50))
+    const display = `:${displayNum}`
+    const xvfb = Bun.spawn(['Xvfb', display, '-screen', '0', options.screen ?? '1280x800x24'], {
+      stdout: 'ignore',
+      stderr: 'ignore',
+    })
+    await sleep(200)
+    try {
+      return await fn({ display, env: { DISPLAY: display } })
+    }
+    finally {
+      await terminateSubprocess(xvfb, 800)
     }
   },
 }
@@ -1601,6 +1839,8 @@ export interface CraftDriver {
   ios: CraftIosHelpers
   android: CraftAndroidHelpers
   gpu: CraftGpuHelpers
+  contract: CraftContractHelpers
+  linux: CraftLinuxHelpers
 }
 
 export const craft: CraftDriver = {
@@ -1754,4 +1994,6 @@ export const craft: CraftDriver = {
   ios: craftIos,
   android: craftAndroid,
   gpu: craftGpu,
+  contract: craftContract,
+  linux: craftLinux,
 }
