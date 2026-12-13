@@ -25,9 +25,13 @@ import { cache } from './cache'
 import { command } from './command'
 import { db } from './database'
 import { events } from './event'
+import { ai, type AiHelper } from './evals'
 import { mail, notifications, queue, storage } from './fakes'
-import { allocatePort, sleep, terminateSubprocess } from './process'
+import { lighthouse, type LighthouseHelper } from './lighthouse'
+import { allocatePort, registerTestCleanup, sleep, terminateSubprocess } from './process'
+import { startService, type StartServiceOptions, type TestService } from './service'
 import { clock } from './time'
+import { webhooks, type WebhooksHelper } from './webhooks'
 
 export { CompiledStxScreen, stx, type StxCompileOptions } from './stx'
 
@@ -442,6 +446,289 @@ export class StacksSchedulerTester {
 }
 
 // =============================================================================
+// Wave 2: Feature Flags Fake, i18n Completeness & In-Process Fake HQ
+// =============================================================================
+
+export class FeatureFlagsFake implements Disposable {
+  private readonly globalFlags = new Map<string, boolean>()
+  private readonly userOverrides = new Map<string, Map<string, boolean>>()
+
+  constructor(initial: Record<string, boolean> = {}) {
+    for (const [k, v] of Object.entries(initial))
+      this.globalFlags.set(k, v)
+    registerTestCleanup(() => this.restore())
+  }
+
+  enable(flag: string): this {
+    this.globalFlags.set(flag, true)
+    return this
+  }
+
+  disable(flag: string): this {
+    this.globalFlags.set(flag, false)
+    return this
+  }
+
+  forUser(userId: string | number, flag: string, enabled: boolean): this {
+    const key = String(userId)
+    if (!this.userOverrides.has(key))
+      this.userOverrides.set(key, new Map())
+    this.userOverrides.get(key)!.set(flag, enabled)
+    return this
+  }
+
+  isEnabled(flag: string, userId?: string | number): boolean {
+    if (userId !== undefined) {
+      const override = this.userOverrides.get(String(userId))?.get(flag)
+      if (override !== undefined)
+        return override
+    }
+    return this.globalFlags.get(flag) ?? false
+  }
+
+  assertEnabled(flag: string, userId?: string | number): this {
+    if (!this.isEnabled(flag, userId))
+      throw new Error(`Expected feature flag "${flag}" to be enabled${userId !== undefined ? ` for user ${userId}` : ''}.`)
+    return this
+  }
+
+  assertDisabled(flag: string, userId?: string | number): this {
+    if (this.isEnabled(flag, userId))
+      throw new Error(`Expected feature flag "${flag}" to be disabled${userId !== undefined ? ` for user ${userId}` : ''}.`)
+    return this
+  }
+
+  restore(): void {
+    this.globalFlags.clear()
+    this.userOverrides.clear()
+  }
+
+  [Symbol.dispose](): void {
+    this.restore()
+  }
+}
+
+export interface FeatureFlagsHelper {
+  fake: (initial?: Record<string, boolean>) => FeatureFlagsFake
+}
+
+export const flags: FeatureFlagsHelper = {
+  fake: (initial?: Record<string, boolean>) => new FeatureFlagsFake(initial),
+}
+
+function flattenLocaleKeys(obj: Record<string, unknown>, prefix: string = '', out: Record<string, string> = {}): Record<string, string> {
+  for (const [k, v] of Object.entries(obj)) {
+    const nextKey = prefix ? `${prefix}.${k}` : k
+    if (v && typeof v === 'object' && !Array.isArray(v))
+      flattenLocaleKeys(v as Record<string, unknown>, nextKey, out)
+    else
+      out[nextKey] = String(v ?? '')
+  }
+  return out
+}
+
+function extractPlaceholders(text: string): string[] {
+  const matches = text.match(/\{[a-zA-Z0-9_]+\}|:[a-zA-Z0-9_]+/g) ?? []
+  return [...new Set(matches)].sort()
+}
+
+export interface I18nHelper {
+  assertNoMissingKeys: (
+    dirOrLocales: string | Record<string, Record<string, unknown>>,
+    options?: { base?: string, checkPlaceholders?: boolean },
+  ) => void
+}
+
+export const i18n: I18nHelper = {
+  assertNoMissingKeys(
+    dirOrLocales: string | Record<string, Record<string, unknown>>,
+    options: { base?: string, checkPlaceholders?: boolean } = {},
+  ): void {
+    const baseLocale = options.base ?? 'en'
+    const locales: Record<string, Record<string, string>> = {}
+
+    if (typeof dirOrLocales === 'string') {
+      const abs = path.resolve(dirOrLocales)
+      if (!fs.existsSync(abs))
+        throw new Error(`Locales directory not found: ${abs}`)
+      for (const file of fs.readdirSync(abs).filter(f => f.endsWith('.json'))) {
+        const name = path.basename(file, '.json')
+        locales[name] = flattenLocaleKeys(JSON.parse(fs.readFileSync(path.join(abs, file), 'utf8')) as Record<string, unknown>)
+      }
+    }
+    else {
+      for (const [name, obj] of Object.entries(dirOrLocales))
+        locales[name] = flattenLocaleKeys(obj)
+    }
+
+    const base = locales[baseLocale]
+    if (!base)
+      throw new Error(`Base locale "${baseLocale}" not found (available: ${Object.keys(locales).join(', ')}).`)
+
+    const issues: string[] = []
+    const baseKeys = Object.keys(base)
+    for (const [locale, entries] of Object.entries(locales)) {
+      if (locale === baseLocale)
+        continue
+      for (const key of baseKeys) {
+        if (!(key in entries) || entries[key].trim() === '') {
+          issues.push(`[${locale}] missing key "${key}"`)
+        }
+        else if (options.checkPlaceholders !== false) {
+          const expectedVars = extractPlaceholders(base[key])
+          const actualVars = extractPlaceholders(entries[key])
+          for (const v of expectedVars) {
+            if (!actualVars.includes(v))
+              issues.push(`[${locale}] key "${key}" missing placeholder ${v}`)
+          }
+        }
+      }
+    }
+
+    if (issues.length > 0)
+      throw new Error(`i18n translation completeness check failed:\n  - ${issues.join('\n  - ')}`)
+  },
+}
+
+export interface FakeHqRecord {
+  path: string
+  headers: Record<string, string>
+  payload: unknown
+  timestamp: number
+}
+
+/**
+ * In-process BugHQ / LogHQ / AnalyticsHQ stand-in (no sockets required).
+ * Handles `/api/connect`, `/api/errors`, `/api/logs`, `/api/events`, and `/api/meter`.
+ */
+export class FakeHqHandle {
+  private readonly errorRecords: FakeHqRecord[] = []
+  private readonly logRecords: FakeHqRecord[] = []
+  private readonly eventRecords: FakeHqRecord[] = []
+  private readonly meterRecords: FakeHqRecord[] = []
+  private readonly token: string
+
+  constructor(options: { token?: string } = {}) {
+    this.token = options.token ?? 'hq_test_token'
+  }
+
+  readonly fetch = async (request: Request): Promise<Response> => {
+    const url = new URL(request.url)
+    const headersObj: Record<string, string> = {}
+    request.headers.forEach((v, k) => { headersObj[k] = v })
+    let payload: unknown = null
+    if (request.body) {
+      const txt = await request.text()
+      try {
+        payload = txt ? JSON.parse(txt) : null
+      }
+      catch {
+        payload = txt
+      }
+    }
+
+    const rec: FakeHqRecord = { path: url.pathname, headers: headersObj, payload, timestamp: Date.now() }
+
+    if (url.pathname.endsWith('/connect')) {
+      return new Response(JSON.stringify({ ok: true, token: this.token, projectId: 'proj_test' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }
+    if (url.pathname.includes('/errors')) {
+      this.errorRecords.push(rec)
+      return new Response(JSON.stringify({ accepted: true, id: `err_${this.errorRecords.length}` }), {
+        status: 202,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }
+    if (url.pathname.includes('/logs')) {
+      this.logRecords.push(rec)
+      return new Response(JSON.stringify({ accepted: true, count: 1 }), {
+        status: 202,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }
+    if (url.pathname.includes('/meter')) {
+      this.meterRecords.push(rec)
+      return new Response(JSON.stringify({ metered: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }
+    if (url.pathname.includes('/events') || url.pathname.includes('/analytics')) {
+      this.eventRecords.push(rec)
+      return new Response(JSON.stringify({ accepted: true }), {
+        status: 202,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }
+
+    return new Response(JSON.stringify({ error: 'Not Found' }), { status: 404 })
+  }
+
+  errors(): FakeHqRecord[] { return [...this.errorRecords] }
+  logs(): FakeHqRecord[] { return [...this.logRecords] }
+  events(): FakeHqRecord[] { return [...this.eventRecords] }
+  meters(): FakeHqRecord[] { return [...this.meterRecords] }
+
+  assertReceivedError(predicate?: string | RegExp | ((rec: FakeHqRecord) => boolean)): this {
+    if (this.errorRecords.length === 0)
+      throw new Error('Expected FakeHQ to receive at least one error report, got 0.')
+    if (predicate !== undefined) {
+      const ok = this.errorRecords.some((r) => {
+        if (typeof predicate === 'function')
+          return predicate(r)
+        const s = JSON.stringify(r.payload)
+        return predicate instanceof RegExp ? predicate.test(s) : s.includes(predicate)
+      })
+      if (!ok)
+        throw new Error(`No FakeHQ error report matched ${String(predicate)}.`)
+    }
+    return this
+  }
+
+  assertReceivedLog(predicate?: string | RegExp | ((rec: FakeHqRecord) => boolean)): this {
+    if (this.logRecords.length === 0)
+      throw new Error('Expected FakeHQ to receive at least one log batch, got 0.')
+    if (predicate !== undefined) {
+      const ok = this.logRecords.some((r) => {
+        if (typeof predicate === 'function')
+          return predicate(r)
+        const s = JSON.stringify(r.payload)
+        return predicate instanceof RegExp ? predicate.test(s) : s.includes(predicate)
+      })
+      if (!ok)
+        throw new Error(`No FakeHQ log record matched ${String(predicate)}.`)
+    }
+    return this
+  }
+
+  assertReceivedEvent(nameOrPredicate?: string | ((rec: FakeHqRecord) => boolean)): this {
+    if (this.eventRecords.length === 0)
+      throw new Error('Expected FakeHQ to receive at least one analytics event, got 0.')
+    if (nameOrPredicate !== undefined) {
+      const ok = this.eventRecords.some((r) => {
+        if (typeof nameOrPredicate === 'function')
+          return nameOrPredicate(r)
+        return JSON.stringify(r.payload).includes(nameOrPredicate)
+      })
+      if (!ok)
+        throw new Error(`No FakeHQ analytics event matched ${String(nameOrPredicate)}.`)
+    }
+    return this
+  }
+
+  reset(): this {
+    this.errorRecords.length = 0
+    this.logRecords.length = 0
+    this.eventRecords.length = 0
+    this.meterRecords.length = 0
+    return this
+  }
+}
+
+// =============================================================================
 // Public `stacks` Testing Driver Facade (Explicit Interface for `isolatedDeclarations`)
 // =============================================================================
 
@@ -456,6 +743,13 @@ export interface StacksDriver {
   clock: typeof clock
   serve: (options: StacksServeOptions) => Promise<StacksApp>
   withServer: <T>(options: StacksServeOptions, fn: (app: StacksApp) => Promise<T>) => Promise<T>
+  startService: (options: StartServiceOptions) => Promise<TestService>
+  lighthouse: LighthouseHelper
+  webhooks: WebhooksHelper
+  ai: AiHelper
+  flags: FeatureFlagsHelper
+  i18n: I18nHelper
+  fakeHq: (options?: { token?: string }) => FakeHqHandle
 }
 
 export const stacks: StacksDriver = {
@@ -646,4 +940,12 @@ export const stacks: StacksDriver = {
     await using app = await stacks.serve(options)
     return await fn(app)
   },
+
+  startService,
+  lighthouse,
+  webhooks,
+  ai,
+  flags,
+  i18n,
+  fakeHq: (options?: { token?: string }) => new FakeHqHandle(options),
 }

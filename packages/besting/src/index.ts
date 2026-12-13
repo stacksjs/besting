@@ -15,23 +15,33 @@ export * from './craft'
 export * from './database'
 export * from './diff'
 export { createDocument, installNodeConstants, installStxDomShims, parseHTML, shimAttributes, VirtualDocument, VirtualElement, VirtualEvent } from './dom'
+export * from './evals'
 export * from './event'
 export * from './fakes'
 export * from './faults'
 export * from './isolated'
+export * from './lighthouse'
 export * from './mocks'
 export * from './png'
 export * from './process'
 export * from './prop'
 export * from './runner'
+export * from './service'
 export * from './snapshots'
 export {
   cronMatchesDate,
+  FakeHqHandle,
+  FeatureFlagsFake,
+  flags,
+  i18n,
   stacks,
   StacksActionTester,
   StacksApp,
   StacksSchedulerTester,
   StacksWsClient,
+  type FakeHqRecord,
+  type FeatureFlagsHelper,
+  type I18nHelper,
   type StacksActionContext,
   type StacksBootHandle,
   type StacksBootOptions,
@@ -47,3 +57,4 @@ export * from './time'
 export * from './types'
 export * from './url'
 export { createVirtualPage, VirtualPage } from './virtual-page'
+export * from './webhooks'
