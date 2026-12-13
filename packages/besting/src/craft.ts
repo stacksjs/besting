@@ -13,8 +13,9 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import process from 'node:process'
 import { parseByteSize } from './bench'
+import { command } from './command'
 import { allocatePort, killProcessTree, sleep, terminateSubprocess } from './process'
-import { assertVisualSnapshot } from './snapshots'
+import { assertNonBlankImage, assertVisualSnapshot } from './snapshots'
 
 export interface CraftNodeSnapshot {
   id: string
@@ -59,6 +60,8 @@ export interface CraftAppSnapshot {
   statusItems?: unknown[]
   shortcuts?: unknown[]
   activationPolicy?: string
+  frameTimesMs?: number[]
+  webViewDebugUrl?: string
 }
 
 export interface CraftActionResult {
@@ -182,6 +185,11 @@ export class CraftNodeHandle {
 
   async hover(hovered: boolean = true): Promise<this> {
     await this.app.hover(this.testId, hovered, this.windowName)
+    return this
+  }
+
+  async rightClick(): Promise<this> {
+    await this.app.rightClick(this.testId, this.windowName)
     return this
   }
 
@@ -329,11 +337,40 @@ export class CraftWindowHandle {
     const bytes = new Uint8Array(fs.readFileSync(capturedPath))
     return assertVisualSnapshot(bytes, name, options)
   }
+
+  assertNativeAccessible(): this {
+    const win = this.snapshot()
+    if (!win)
+      throw new Error(`Craft window "${this.name}" not found.`)
+    const interactiveTypes = new Set(['button', 'input', 'textfield', 'checkbox', 'switch', 'picker', 'slider', 'link', 'toggle'])
+    const violations: string[] = []
+    for (const node of win.nodes) {
+      if (!node.visible || node.hiddenAncestor)
+        continue
+      const t = node.type.toLowerCase()
+      if (!interactiveTypes.has(t))
+        continue
+      const hasLabel = Boolean((node.label && node.label.trim()) || (node.value && node.value.trim()))
+      if (!hasLabel)
+        violations.push(`Interactive ${node.type} "${node.id}" has no accessible label or value`)
+      if (node.frame[2] <= 0 || node.frame[3] <= 0)
+        violations.push(`Interactive ${node.type} "${node.id}" has zero-area frame ${JSON.stringify(node.frame)}`)
+    }
+    if (violations.length > 0)
+      throw new Error(`Native accessibility violations in window "${this.name}":\n  - ${violations.join('\n  - ')}`)
+    return this
+  }
 }
 
 // =============================================================================
 // CraftApp Controller (Instant Crash Detection + AsyncDisposable)
 // =============================================================================
+
+export interface CraftTrayHandle {
+  assertVisible: () => CraftTrayHandle
+  assertTitle: (expected: string) => CraftTrayHandle
+  click: () => Promise<CraftTrayHandle>
+}
 
 export class CraftApp implements AsyncDisposable {
   private proc: Subprocess | null
@@ -569,6 +606,69 @@ export class CraftApp implements AsyncDisposable {
     return this
   }
 
+  async rightClick(target: string, windowName: string = 'main'): Promise<this> {
+    await this.runAction({ action: 'rightClick', target, window: windowName }, `rightClick(${target})`)
+    return this
+  }
+
+  readonly menu: {
+    trigger: (idOrPath: string) => Promise<CraftApp>
+    assertHas: (titleOrId: string) => CraftApp
+  } = {
+    trigger: async (idOrPath: string): Promise<CraftApp> => {
+      await this.runAction({ action: 'menu', id: idOrPath }, `menu.trigger(${idOrPath})`)
+      return this
+    },
+    assertHas: (titleOrId: string): CraftApp => {
+      const items = JSON.stringify(this.snapshot()?.menu ?? [])
+      if (!items.toLowerCase().includes(titleOrId.toLowerCase()))
+        throw new Error(`Expected Craft application menu to include "${titleOrId}".`)
+      return this
+    },
+  }
+
+  readonly contextMenu: {
+    pick: (item: string) => Promise<CraftApp>
+  } = {
+    pick: async (item: string): Promise<CraftApp> => {
+      await this.runAction({ action: 'contextMenuPick', value: item }, `contextMenu.pick(${item})`)
+      return this
+    },
+  }
+
+  tray(): CraftTrayHandle {
+    const handle: CraftTrayHandle = {
+      assertVisible: (): CraftTrayHandle => {
+        const items = this.snapshot()?.statusItems ?? []
+        if (items.length === 0)
+          throw new Error('Expected Craft menubar/tray status item to be visible, found none.')
+        return handle
+      },
+      assertTitle: (expected: string): CraftTrayHandle => {
+        const items = JSON.stringify(this.snapshot()?.statusItems ?? [])
+        if (!items.includes(expected))
+          throw new Error(`Expected Craft tray title "${expected}", got ${items}.`)
+        return handle
+      },
+      click: async (): Promise<CraftTrayHandle> => {
+        await this.runAction({ action: 'trayClick' }, 'tray.click()')
+        return handle
+      },
+    }
+    return handle
+  }
+
+  async dropFiles(filePaths: string[], target?: string, windowName: string = 'main'): Promise<this> {
+    const resolved = filePaths.map(f => path.resolve(f))
+    await this.runAction({ action: 'dropFiles', files: resolved, target, window: windowName }, `dropFiles(${resolved.length})`)
+    return this
+  }
+
+  async spawnSecondInstance(args: string[] = []): Promise<this> {
+    await this.runAction({ action: 'secondInstance', args }, `spawnSecondInstance(${args.join(' ')})`)
+    return this
+  }
+
   async dragSplit(target: string, position: number, divider: number = 0, windowName: string = 'main'): Promise<number[]> {
     const res = await this.runAction(
       { action: 'split', target, position, divider, window: windowName },
@@ -741,6 +841,34 @@ export class CraftApp implements AsyncDisposable {
     if (this.readyDurationMs > maxMs)
       throw new Error(`Craft cold start took ${this.readyDurationMs.toFixed(1)}ms (budget: ${maxMs}ms).`)
     return this
+  }
+
+  async assertNonBlankScreenshot(windowName: string = 'main'): Promise<this> {
+    const shotPath = await this.screenshot(undefined, windowName)
+    assertNonBlankImage(new Uint8Array(fs.readFileSync(shotPath)))
+    return this
+  }
+
+  assertFrameTimeP95Under(maxMs: number, samples?: readonly number[]): this {
+    const data = samples ?? this.snapshot()?.frameTimesMs ?? []
+    if (data.length === 0)
+      throw new Error('No frame time samples available on Craft snapshot.')
+    craftGpu.assertFrameBudget(data, { maxP95Ms: maxMs })
+    return this
+  }
+
+  async assertMemoryRssUnder(maxBudget: number | string): Promise<number> {
+    if (!this.proc)
+      throw new Error('Cannot measure RSS: Craft process is not running.')
+    const limit = parseByteSize(maxBudget)
+    const res = await command('ps', ['-o', 'rss=', '-p', String(this.proc.pid)]).run()
+    const kb = Number.parseInt(res.stdout.trim(), 10)
+    if (!Number.isFinite(kb))
+      throw new Error(`Unable to read RSS for Craft PID ${this.proc.pid}.`)
+    const bytes = kb * 1024
+    if (bytes > limit)
+      throw new Error(`Craft process RSS (${bytes} bytes) exceeded budget (${limit} bytes).`)
+    return bytes
   }
 
   async quit(): Promise<void> {
@@ -1070,14 +1198,86 @@ export interface CraftMobileEvidenceReport {
   error?: string
 }
 
+export interface CraftUpdateLifecycleOptions {
+  v1: string
+  v2: string
+  installDir?: string
+  verifyRollback?: boolean
+  verifyRun?: (stagedPath: string, phase: 'v1' | 'v2' | 'rollback') => void | Promise<void>
+}
+
+export interface CraftUpdateLifecycleResult {
+  v1Hash: string
+  v2Hash: string
+  rollbackHash?: string
+  stagedPath: string
+}
+
 export interface CraftPackagingHelpers {
   hashArtifact: (artifactPath: string) => { sha256: string, kind: 'file' | 'tree' }
   assertBinarySizeUnder: (artifactPath: string, budget: number | string) => number
   assertMacBundleValid: (appBundlePath: string) => { executable: string, bundleId?: string }
+  assertCodeSigned: (artifactPath: string) => Promise<void>
+  verifyUpdateLifecycle: (options: CraftUpdateLifecycleOptions) => Promise<CraftUpdateLifecycleResult>
 }
 
 export interface CraftMobileHelpers {
   buildEvidenceReport: (platform: 'ios' | 'android', legs: CraftMobileLegOutcome[], writePath?: string) => CraftMobileEvidenceReport
+}
+
+export interface CraftIosSimulator {
+  udid: string
+  name: string
+  state: string
+  runtime: string
+}
+
+export interface CraftTapSample {
+  id?: string
+  sentAt: number
+  handledAt?: number
+}
+
+export interface CraftIosHelpers {
+  isAvailable: () => Promise<boolean>
+  listSimulators: () => Promise<CraftIosSimulator[]>
+  boot: (udid: string) => Promise<void>
+  install: (udid: string, appPath: string) => Promise<void>
+  launch: (udid: string, bundleId: string, args?: string[]) => Promise<void>
+  openUrl: (udid: string, url: string) => Promise<void>
+  screenshot: (udid: string, destPath: string) => Promise<string>
+  assertNoDroppedTaps: (taps: readonly CraftTapSample[], options?: { maxLatencyMs?: number }) => void
+}
+
+export interface CraftAndroidHelpers {
+  isAvailable: () => Promise<boolean>
+  listDevices: () => Promise<Array<{ serial: string, state: string }>>
+  install: (serial: string, apkPath: string) => Promise<void>
+  launch: (serial: string, component: string) => Promise<void>
+  tap: (serial: string, x: number, y: number) => Promise<void>
+  inputText: (serial: string, text: string) => Promise<void>
+  screenshot: (serial: string, destPath: string) => Promise<string>
+  logcat: (serial: string, lines?: number) => Promise<string>
+}
+
+export interface CraftGpuBudgetOptions {
+  maxP95Ms?: number
+  maxP99Ms?: number
+  maxDroppedFrames?: number
+  targetFps?: number
+}
+
+export interface CraftGpuBudgetResult {
+  samples: number
+  p50Ms: number
+  p95Ms: number
+  p99Ms: number
+  droppedFrames: number
+}
+
+export interface CraftGpuHelpers {
+  assertNonBlankPng: (pngPathOrBytes: string | Uint8Array) => void
+  assertFrameBudget: (frameTimesMs: readonly number[], options?: CraftGpuBudgetOptions) => CraftGpuBudgetResult
 }
 
 export const craftPackaging: CraftPackagingHelpers = {
@@ -1138,6 +1338,223 @@ export const craftPackaging: CraftPackagingHelpers = {
       throw new Error(`macOS .app executable missing: ${exePath}`)
     return { executable: exePath, bundleId }
   },
+
+  async assertCodeSigned(artifactPath: string): Promise<void> {
+    const resolved = path.resolve(artifactPath)
+    if (!fs.existsSync(resolved))
+      throw new Error(`Artifact not found for codesign verification: ${resolved}`)
+    if (process.platform !== 'darwin')
+      return
+    const res = await command('codesign', ['--verify', '--deep', '--strict', resolved]).run()
+    if (res.exitCode !== 0)
+      throw new Error(`codesign verification failed for ${resolved}:\n${res.stderr || res.stdout}`)
+  },
+
+  async verifyUpdateLifecycle(options: CraftUpdateLifecycleOptions): Promise<CraftUpdateLifecycleResult> {
+    const v1Src = path.resolve(options.v1)
+    const v2Src = path.resolve(options.v2)
+    if (!fs.existsSync(v1Src))
+      throw new Error(`Update lifecycle v1 artifact not found: ${v1Src}`)
+    if (!fs.existsSync(v2Src))
+      throw new Error(`Update lifecycle v2 artifact not found: ${v2Src}`)
+
+    const v1Expected = craftPackaging.hashArtifact(v1Src).sha256
+    const v2Expected = craftPackaging.hashArtifact(v2Src).sha256
+    if (v1Expected === v2Expected)
+      throw new Error('Update lifecycle requires distinct v1 and v2 artifacts, but their SHA-256 hashes are identical.')
+
+    const ownsDir = !options.installDir
+    const workDir = options.installDir ? path.resolve(options.installDir) : fs.mkdtempSync(path.join(os.tmpdir(), 'besting-craft-update-'))
+    const targetName = path.basename(v1Src)
+    const stagedPath = path.join(workDir, targetName)
+    const backupPath = path.join(workDir, `${targetName}.backup`)
+
+    const copyArtifact = (src: string, dst: string): void => {
+      fs.rmSync(dst, { recursive: true, force: true })
+      fs.cpSync(src, dst, { recursive: true, verbatimSymlinks: true })
+    }
+
+    try {
+      // Phase 1: Install v1
+      copyArtifact(v1Src, stagedPath)
+      const v1StagedHash = craftPackaging.hashArtifact(stagedPath).sha256
+      if (v1StagedHash !== v1Expected)
+        throw new Error(`v1 staged hash mismatch (${v1StagedHash} !== ${v1Expected})`)
+      await options.verifyRun?.(stagedPath, 'v1')
+
+      // Phase 2: Backup v1 and upgrade to v2
+      copyArtifact(stagedPath, backupPath)
+      copyArtifact(v2Src, stagedPath)
+      const v2StagedHash = craftPackaging.hashArtifact(stagedPath).sha256
+      if (v2StagedHash !== v2Expected)
+        throw new Error(`v2 staged hash mismatch (${v2StagedHash} !== ${v2Expected})`)
+      await options.verifyRun?.(stagedPath, 'v2')
+
+      // Phase 3: Optional rollback to v1
+      let rollbackHash: string | undefined
+      if (options.verifyRollback !== false) {
+        copyArtifact(backupPath, stagedPath)
+        rollbackHash = craftPackaging.hashArtifact(stagedPath).sha256
+        if (rollbackHash !== v1Expected)
+          throw new Error(`Rollback hash mismatch: expected v1 hash ${v1Expected}, got ${rollbackHash}`)
+        await options.verifyRun?.(stagedPath, 'rollback')
+      }
+
+      return { v1Hash: v1StagedHash, v2Hash: v2StagedHash, rollbackHash, stagedPath }
+    }
+    finally {
+      if (ownsDir)
+        fs.rmSync(workDir, { recursive: true, force: true })
+    }
+  },
+}
+
+export const craftIos: CraftIosHelpers = {
+  async isAvailable(): Promise<boolean> {
+    if (process.platform !== 'darwin')
+      return false
+    const res = await command('xcrun', ['simctl', 'help']).run()
+    return res.exitCode === 0
+  },
+
+  async listSimulators(): Promise<CraftIosSimulator[]> {
+    const res = await command('xcrun', ['simctl', 'list', 'devices', '-j']).run()
+    res.assertSucceeded()
+    const parsed = JSON.parse(res.stdout) as { devices?: Record<string, Array<{ udid: string, name: string, state: string }>> }
+    const out: CraftIosSimulator[] = []
+    for (const [runtime, list] of Object.entries(parsed.devices ?? {})) {
+      for (const dev of list)
+        out.push({ udid: dev.udid, name: dev.name, state: dev.state, runtime })
+    }
+    return out
+  },
+
+  async boot(udid: string): Promise<void> {
+    const res = await command('xcrun', ['simctl', 'boot', udid]).run()
+    if (res.exitCode !== 0 && !res.stderr.includes('Unable to boot device in current state: Booted'))
+      res.assertSucceeded()
+  },
+
+  async install(udid: string, appPath: string): Promise<void> {
+    const res = await command('xcrun', ['simctl', 'install', udid, path.resolve(appPath)]).run()
+    res.assertSucceeded()
+  },
+
+  async launch(udid: string, bundleId: string, args: string[] = []): Promise<void> {
+    const res = await command('xcrun', ['simctl', 'launch', udid, bundleId, ...args]).run()
+    res.assertSucceeded()
+  },
+
+  async openUrl(udid: string, url: string): Promise<void> {
+    const res = await command('xcrun', ['simctl', 'openurl', udid, url]).run()
+    res.assertSucceeded()
+  },
+
+  async screenshot(udid: string, destPath: string): Promise<string> {
+    const abs = path.resolve(destPath)
+    fs.mkdirSync(path.dirname(abs), { recursive: true })
+    const res = await command('xcrun', ['simctl', 'io', udid, 'screenshot', abs]).run()
+    res.assertSucceeded()
+    return abs
+  },
+
+  assertNoDroppedTaps(taps: readonly CraftTapSample[], options: { maxLatencyMs?: number } = {}): void {
+    const maxLatency = options.maxLatencyMs ?? 300
+    const dropped = taps.filter(t => t.handledAt === undefined)
+    if (dropped.length > 0)
+      throw new Error(`Detected ${dropped.length} dropped tap(s) out of ${taps.length} (${dropped.map(d => d.id ?? d.sentAt).join(', ')}).`)
+    const slow = taps.filter(t => (t.handledAt! - t.sentAt) > maxLatency)
+    if (slow.length > 0) {
+      const worst = Math.max(...slow.map(t => t.handledAt! - t.sentAt))
+      throw new Error(`Detected ${slow.length} delayed tap(s) exceeding ${maxLatency}ms budget (worst: ${worst.toFixed(1)}ms).`)
+    }
+  },
+}
+
+export const craftAndroid: CraftAndroidHelpers = {
+  async isAvailable(): Promise<boolean> {
+    const res = await command('adb', ['version']).run().catch(() => null)
+    return Boolean(res && res.exitCode === 0)
+  },
+
+  async listDevices(): Promise<Array<{ serial: string, state: string }>> {
+    const res = await command('adb', ['devices']).run()
+    res.assertSucceeded()
+    const lines = res.stdout.split(/\r?\n/).slice(1).map(l => l.trim()).filter(Boolean)
+    return lines.map((line) => {
+      const [serial, state = 'unknown'] = line.split(/\s+/)
+      return { serial, state }
+    })
+  },
+
+  async install(serial: string, apkPath: string): Promise<void> {
+    const res = await command('adb', ['-s', serial, 'install', '-r', path.resolve(apkPath)]).run()
+    res.assertSucceeded()
+  },
+
+  async launch(serial: string, component: string): Promise<void> {
+    const res = await command('adb', ['-s', serial, 'shell', 'am', 'start', '-n', component]).run()
+    res.assertSucceeded()
+  },
+
+  async tap(serial: string, x: number, y: number): Promise<void> {
+    const res = await command('adb', ['-s', serial, 'shell', 'input', 'tap', String(Math.round(x)), String(Math.round(y))]).run()
+    res.assertSucceeded()
+  },
+
+  async inputText(serial: string, text: string): Promise<void> {
+    const escaped = text.replace(/\s+/g, '%s')
+    const res = await command('adb', ['-s', serial, 'shell', 'input', 'text', escaped]).run()
+    res.assertSucceeded()
+  },
+
+  async screenshot(serial: string, destPath: string): Promise<string> {
+    const abs = path.resolve(destPath)
+    fs.mkdirSync(path.dirname(abs), { recursive: true })
+    const remote = `/sdcard/besting-shot-${Date.now()}.png`
+    const cap = await command('adb', ['-s', serial, 'shell', 'screencap', '-p', remote]).run()
+    cap.assertSucceeded()
+    const pull = await command('adb', ['-s', serial, 'pull', remote, abs]).run()
+    pull.assertSucceeded()
+    await command('adb', ['-s', serial, 'shell', 'rm', '-f', remote]).run().catch(() => {})
+    return abs
+  },
+
+  async logcat(serial: string, lines: number = 200): Promise<string> {
+    const res = await command('adb', ['-s', serial, 'logcat', '-d', '-t', String(lines)]).run()
+    res.assertSucceeded()
+    return res.stdout
+  },
+}
+
+export const craftGpu: CraftGpuHelpers = {
+  assertNonBlankPng(pngPathOrBytes: string | Uint8Array): void {
+    const bytes = typeof pngPathOrBytes === 'string'
+      ? new Uint8Array(fs.readFileSync(path.resolve(pngPathOrBytes)))
+      : pngPathOrBytes
+    assertNonBlankImage(bytes)
+  },
+
+  assertFrameBudget(frameTimesMs: readonly number[], options: CraftGpuBudgetOptions = {}): CraftGpuBudgetResult {
+    if (frameTimesMs.length === 0)
+      throw new Error('Cannot evaluate GPU frame budget with 0 frame samples.')
+    const sorted = [...frameTimesMs].sort((a, b) => a - b)
+    const pct = (p: number): number => sorted[Math.min(sorted.length - 1, Math.floor((p / 100) * sorted.length))]
+    const p50Ms = pct(50)
+    const p95Ms = pct(95)
+    const p99Ms = pct(99)
+    const targetBudgetMs = 1000 / (options.targetFps ?? 60)
+    const droppedFrames = frameTimesMs.filter(ms => ms > targetBudgetMs * 1.25).length
+
+    if (options.maxP95Ms !== undefined && p95Ms > options.maxP95Ms)
+      throw new Error(`GPU frame time p95 (${p95Ms.toFixed(2)}ms) exceeded budget (${options.maxP95Ms}ms).`)
+    if (options.maxP99Ms !== undefined && p99Ms > options.maxP99Ms)
+      throw new Error(`GPU frame time p99 (${p99Ms.toFixed(2)}ms) exceeded budget (${options.maxP99Ms}ms).`)
+    if (options.maxDroppedFrames !== undefined && droppedFrames > options.maxDroppedFrames)
+      throw new Error(`GPU dropped ${droppedFrames} frame(s) (> ${(targetBudgetMs * 1.25).toFixed(1)}ms), budget is ${options.maxDroppedFrames}.`)
+
+    return { samples: frameTimesMs.length, p50Ms, p95Ms, p99Ms, droppedFrames }
+  },
 }
 
 export const craftMobile: CraftMobileHelpers = {
@@ -1181,6 +1598,9 @@ export interface CraftDriver {
   mockBridge: (options?: { platform?: 'macos' | 'linux' | 'windows' | 'ios' | 'android' }) => CraftBridgeMock
   packaging: CraftPackagingHelpers
   mobile: CraftMobileHelpers
+  ios: CraftIosHelpers
+  android: CraftAndroidHelpers
+  gpu: CraftGpuHelpers
 }
 
 export const craft: CraftDriver = {
@@ -1331,4 +1751,7 @@ export const craft: CraftDriver = {
   mockBridge: createCraftBridgeMock,
   packaging: craftPackaging,
   mobile: craftMobile,
+  ios: craftIos,
+  android: craftAndroid,
+  gpu: craftGpu,
 }
