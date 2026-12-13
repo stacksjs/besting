@@ -31,6 +31,10 @@ export interface CraftNodeSnapshot {
   paneSizes?: number[]
   paneCollapsed?: boolean[]
   orientation?: 'horizontal' | 'vertical'
+  scrollOffset?: [number, number]
+  contentSize?: [number, number]
+  viewportSize?: [number, number]
+  horizontal?: boolean
   style?: Record<string, unknown>
 }
 
@@ -69,6 +73,12 @@ export interface CraftActionResult {
   error?: string
   path?: string
   paneSizes?: number[]
+  x?: number
+  y?: number
+  contentWidth?: number
+  contentHeight?: number
+  viewportWidth?: number
+  viewportHeight?: number
   value?: unknown
 }
 
@@ -706,6 +716,31 @@ export class CraftApp implements AsyncDisposable {
       `dragSplit(${target}, ${position})`,
     )
     return Array.isArray(res.paneSizes) ? res.paneSizes : []
+  }
+
+  async scroll(
+    target: string,
+    offset: { x?: number, y?: number },
+    windowName: string = 'main',
+  ): Promise<{ x: number, y: number, contentWidth: number, contentHeight: number, viewportWidth: number, viewportHeight: number }> {
+    const res = await this.runAction(
+      {
+        action: 'scroll',
+        target,
+        ...(offset.x !== undefined ? { x: offset.x } : {}),
+        ...(offset.y !== undefined ? { y: offset.y } : {}),
+        window: windowName,
+      },
+      `scroll(${target}, ${JSON.stringify(offset)})`,
+    )
+    return {
+      x: Number(res.x ?? 0),
+      y: Number(res.y ?? 0),
+      contentWidth: Number(res.contentWidth ?? 0),
+      contentHeight: Number(res.contentHeight ?? 0),
+      viewportWidth: Number(res.viewportWidth ?? 0),
+      viewportHeight: Number(res.viewportHeight ?? 0),
+    }
   }
 
   async command(id: string, windowName?: string): Promise<this> {
