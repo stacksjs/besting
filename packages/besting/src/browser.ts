@@ -77,19 +77,29 @@ export function getBundledChromiumPath(): string {
  * Find Chrome/Chromium executable
  */
 export function findChrome(): string | null {
+  const envPath = process.env.BESTING_CHROME_PATH || process.env.CHROME_PATH
+  if (envPath && fs.existsSync(envPath)) {
+    return envPath
+  }
+
   // Check for bundled Chromium first
   const bundledPath = getBundledChromiumPath()
   if (fs.existsSync(bundledPath)) {
     return bundledPath
   }
 
-  // Common Chrome installation paths
+  // Common Chrome / Chromium installation paths
   const chromePaths = [
     // macOS
     '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    '/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing',
     '/Applications/Chromium.app/Contents/MacOS/Chromium',
+    '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
+    '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+    '/Applications/Arc.app/Contents/MacOS/Arc',
     // Linux
     '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable',
     '/usr/bin/chromium',
     '/usr/bin/chromium-browser',
     '/snap/bin/chromium',
@@ -229,6 +239,10 @@ class Page {
   }
 
   async goto(url: string): Promise<void> {
+    return this.navigate(url)
+  }
+
+  async visit(url: string): Promise<void> {
     return this.navigate(url)
   }
 
@@ -1202,6 +1216,35 @@ class Browser {
     }
   }
 
+  private userDataDir: string | null = null
+
+  private allocateDebugPort(): number {
+    const probe = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('') })
+    const port = probe.port ?? 9222
+    probe.stop(true)
+    return port
+  }
+
+  private async waitForDebugUrl(timeoutMs = 15000): Promise<string> {
+    const deadline = Date.now() + timeoutMs
+    let lastError = ''
+    while (Date.now() < deadline) {
+      try {
+        const response = await fetch(`http://127.0.0.1:${this.debugPort}/json/version`)
+        if (response.ok) {
+          const json = await response.json() as { webSocketDebuggerUrl?: string }
+          if (json?.webSocketDebuggerUrl)
+            return json.webSocketDebuggerUrl
+        }
+      }
+      catch (err) {
+        lastError = err instanceof Error ? err.message : String(err)
+      }
+      await this.sleep(100)
+    }
+    throw new Error(`Timed out waiting for browser DevTools on port ${this.debugPort}: ${lastError}`)
+  }
+
   private async launchChrome(): Promise<void> {
     // Find Chrome/Chromium binary
     const chromePath = this.options.executablePath || findChrome()
@@ -1212,8 +1255,12 @@ class Browser {
       )
     }
 
+    this.debugPort = this.allocateDebugPort()
+    this.userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'besting-chrome-'))
+
     const args = [
       `--remote-debugging-port=${this.debugPort}`,
+      `--user-data-dir=${this.userDataDir}`,
       '--no-first-run',
       '--no-default-browser-check',
       '--disable-background-networking',
@@ -1254,13 +1301,8 @@ class Browser {
       stderr: 'pipe',
     })
 
-    // Wait for Chrome to start
-    await this.sleep(1000)
-
-    // Get WebSocket debugger URL
-    const response = await fetch(`http://localhost:${this.debugPort}/json/version`)
-    const json = await response.json()
-    const wsUrl = json.webSocketDebuggerUrl
+    // Poll until DevTools is accepting connections
+    const wsUrl = await this.waitForDebugUrl(Math.min(this.options.timeout, 15000))
 
     // Connect to Chrome DevTools Protocol
     this.client = new CDPClient(wsUrl)
@@ -1335,12 +1377,33 @@ class Browser {
 
   async close(): Promise<void> {
     if (this.client) {
-      await this.client.close()
+      try {
+        await this.client.close()
+      }
+      catch {}
+      this.client = null
     }
 
     if (this.process) {
-      this.process.kill()
+      try {
+        this.process.kill('SIGTERM')
+        const exited = await Promise.race([
+          this.process.exited.then(() => true),
+          this.sleep(2000).then(() => false),
+        ])
+        if (!exited)
+          this.process.kill('SIGKILL')
+      }
+      catch {}
       this.process = null
+    }
+
+    if (this.userDataDir) {
+      try {
+        fs.rmSync(this.userDataDir, { recursive: true, force: true })
+      }
+      catch {}
+      this.userDataDir = null
     }
   }
 

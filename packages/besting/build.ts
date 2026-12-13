@@ -7,5 +7,6 @@ await Bun.build({
   splitting: true,
   target: 'bun',
   minify: true,
+  external: ['@stacksjs/stx', '@stacksjs/stx/native'],
   plugins: [dts()],
 })
