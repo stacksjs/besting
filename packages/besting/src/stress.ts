@@ -1,9 +1,17 @@
 /* eslint-disable no-console */
 import { spawn } from 'bun'
+import * as fs from 'node:fs'
 import process from 'node:process'
 
+export interface StressAssertions {
+  assertP95Under: (ms: number) => StressTestResult
+  assertMedianUnder: (ms: number) => StressTestResult
+  assertErrorRateUnder: (maxRatio: number) => StressTestResult
+  assertRpsAbove: (minRps: number) => StressTestResult
+}
+
 // Types for stress test results
-export interface StressTestResult {
+export interface StressTestResult extends Partial<StressAssertions> {
   requests: {
     count: number
     duration: {
@@ -313,10 +321,11 @@ class StressTest implements StressTestBuilder {
     }
 
     // Add body if necessary for certain methods
+    let tmpFilename: string | null = null
     if (payload && ['POST', 'PUT', 'PATCH', 'OPTIONS'].includes(method)) {
       // Create temporary file for payload
       const payloadStr = JSON.stringify(payload)
-      const tmpFilename = `/tmp/besting-payload-${Date.now()}.json`
+      tmpFilename = `/tmp/besting-payload-${Date.now()}-${process.pid}.json`
       const tmpFile = Bun.file(tmpFilename)
       await Bun.write(tmpFile, payloadStr)
 
@@ -332,15 +341,28 @@ class StressTest implements StressTestBuilder {
     }
 
     // Run bombardier
-    const proc = spawn(['bombardier', ...args], {
-      stdout: 'pipe',
-      stderr: 'pipe',
-    })
+    let output: string
+    let stderr: string
+    let exitCode: number
+    try {
+      const proc = spawn(['bombardier', ...args], {
+        stdout: 'pipe',
+        stderr: 'pipe',
+      })
 
-    // Get output
-    const output = await new Response(proc.stdout).text()
-    const stderr = await new Response(proc.stderr).text()
-    const exitCode = await proc.exited
+      // Get output
+      output = await new Response(proc.stdout).text()
+      stderr = await new Response(proc.stderr).text()
+      exitCode = await proc.exited
+    }
+    finally {
+      if (tmpFilename) {
+        try {
+          fs.rmSync(tmpFilename, { force: true })
+        }
+        catch {}
+      }
+    }
 
     if (exitCode !== 0) {
       throw new Error(`Bombardier failed: ${stderr}`)
@@ -355,7 +377,7 @@ class StressTest implements StressTestBuilder {
     }
 
     // Convert bombardier results to our StressTestResult format
-    return this.processRawBombardierResults(bombardierResult)
+    return attachStressAssertions(this.processRawBombardierResults(bombardierResult))
   }
 
   /**
@@ -609,7 +631,7 @@ class StressTest implements StressTestBuilder {
       console.log('Stress test results:', JSON.stringify(result, null, 2))
     }
 
-    return result
+    return attachStressAssertions(result)
   }
 
   /**
@@ -639,6 +661,31 @@ class StressTest implements StressTestBuilder {
     const index = Math.ceil((percentile / 100) * values.length) - 1
     return values[Math.max(0, Math.min(values.length - 1, index))]
   }
+}
+
+function attachStressAssertions(result: StressTestResult): StressTestResult {
+  result.assertP95Under = (ms: number): StressTestResult => {
+    if (result.requests.duration.p95 > ms)
+      throw new Error(`Stress test p95 latency ${result.requests.duration.p95.toFixed(2)}ms exceeded budget ${ms}ms.`)
+    return result
+  }
+  result.assertMedianUnder = (ms: number): StressTestResult => {
+    if (result.requests.duration.med > ms)
+      throw new Error(`Stress test median latency ${result.requests.duration.med.toFixed(2)}ms exceeded budget ${ms}ms.`)
+    return result
+  }
+  result.assertErrorRateUnder = (maxRatio: number): StressTestResult => {
+    const ratio = result.requests.count > 0 ? result.requests.failed.count / result.requests.count : 0
+    if (ratio > maxRatio)
+      throw new Error(`Stress test error rate ${(ratio * 100).toFixed(2)}% exceeded budget ${(maxRatio * 100).toFixed(2)}%.`)
+    return result
+  }
+  result.assertRpsAbove = (minRps: number): StressTestResult => {
+    if (result.requests.rate < minRps)
+      throw new Error(`Stress test throughput ${result.requests.rate.toFixed(1)} req/s below budget ${minRps} req/s.`)
+    return result
+  }
+  return result
 }
 
 /**
