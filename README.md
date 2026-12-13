@@ -10,7 +10,7 @@ The fluent, Pest + Playwright + Laravel-inspired testing framework built for **B
 
 ## Highlights
 
-- **Ultra-Readable Pest-Style DSL** — chainable `.tags()`, `.timeout()`, `.retry()`, `.repeat()`, `.onlyOn()`, `.skipIf()`, `.fails()`, `.with(dataset)`, typed dependency-injected fixtures (`test.extend`), and `cartesian()` matrices.
+- **Extremely-Readable Pest-Style DSL** — chainable `.tags()`, `.timeout()`, `.retry()`, `.repeat()`, `.onlyOn()`, `.skipIf()`, `.fails()`, `.with(dataset)`, typed dependency-injected fixtures (`test.extend`), and `cartesian()` matrices.
 - **55+ Chainable Matchers + Compile-Time Types** — `.and` negation resets, `expect.soft()`, `expect.poll()`, `expect.extend()`, Standard Schema v1 (`toMatchSchema`), `.each()`, and zero-dep `expectTypeOf<T>()`.
 - **Full-Stack Testing Primitives** — `besting/http` (`AssertableJson`, OpenAPI, `http.fake`, CookieJar), `besting/db` (disposable SQLite, sub-ms binary snapshots, factories, N+1 query detector), `besting/auth` (gates, JWT, software WebAuthn passkeys), `besting/fakes` (events, cache, mail, queue, storage, notifications), `besting/time`, `besting/faults`, `besting/command`, `besting/isolated`, `besting/arch`, `besting/prop`, `besting/bench`, `besting/a11y`, `besting/snapshots`, and `besting/stress`.
 - **Browser & Virtual DOM 2.0** — Pure-Bun CDP browser testing (`getByRole`, `getByLabel`, `getByText`, `getByTestId`, `page.route()` via CDP `Fetch`, WCAG A/AA audits, visual screenshot diffs, failure evidence bundles) plus lightning-fast `VirtualPage` via `very-happy-dom`.
