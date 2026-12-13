@@ -1,4 +1,4 @@
-export type BestingReporter = 'pretty' | 'verbose' | 'dots' | 'json' | 'junit' | 'github-actions'
+export type BestingReporter = 'pretty' | 'verbose' | 'dots' | 'json' | 'junit' | 'github-actions' | 'html' | 'ndjson'
 
 export type BestingEnvironment = 'bun' | 'virtual-dom' | 'browser'
 
@@ -23,6 +23,7 @@ export interface BestingProjectConfig {
   runner?: 'bun' | 'typecheck' | 'zig'
   isolated?: boolean
   workers?: number
+  jobs?: number
   timeout?: number
   retries?: number
   onlyOn?: Array<'darwin' | 'linux' | 'win32'>

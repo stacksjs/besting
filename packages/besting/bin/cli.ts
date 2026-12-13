@@ -5,6 +5,10 @@ import process from 'node:process'
 import { CLI } from '@stacksjs/clapp'
 import { version } from '../package.json'
 import { findChrome, findFirefox } from '../src/browser'
+import { downloadChromeForTesting } from '../src/chrome'
+import { getGitChangedFiles } from '../src/graph'
+import { startUiServer } from '../src/html-report'
+import { formatMutationReport, runMutationTesting } from '../src/mutate'
 import { runBesting, runDoctor, runInit, runTypecheck } from '../src/runner'
 import { runStressCommand } from '../src/stress'
 
@@ -24,8 +28,16 @@ interface TestCliOptions {
   randomize?: boolean
   seed?: string | number
   repeat?: string | number
+  retries?: string | number
   timeout?: string | number
   reporter?: BestingReporter
+  reportPath?: string
+  changed?: boolean
+  since?: string
+  failed?: boolean
+  failedFirst?: boolean
+  detectLeaks?: boolean
+  failOnLeak?: boolean
   verbose?: boolean
 }
 
@@ -37,7 +49,14 @@ function attachTestOptions(cmd: ReturnType<CLI['command']>): ReturnType<CLI['com
     .option('-w, --watch', 'Watch files and re-run on change')
     .option('--isolated', 'Run each test file in its own isolated Bun process')
     .option('--workers <n>', 'Maximum parallel isolated workers (default: 2)')
-    .option('--shard <index/total>', 'Run a shard of test files (e.g. 1/4)')
+    .option('--shard <index/total>', 'Run a duration-balanced shard of test files (e.g. 1/4)')
+    .option('--changed', 'Run only test files affected by git-changed files (import graph)')
+    .option('--since <ref>', 'Git base ref for --changed (e.g. origin/main)')
+    .option('--failed', 'Re-run only test files that failed in the previous run')
+    .option('--failed-first', 'Run previously failing test files first')
+    .option('--retries <n>', 'Retry failing test files up to N times and track flakes')
+    .option('--detect-leaks', 'Monitor RSS growth / handle leaks per test file')
+    .option('--fail-on-leak', 'Fail test files that trigger a leak warning')
     .option('--bail', 'Stop after the first failing test')
     .option('--coverage', 'Collect code coverage')
     .option('-u, --update-snapshots', 'Update HTML, JSON, and visual snapshots')
@@ -45,7 +64,8 @@ function attachTestOptions(cmd: ReturnType<CLI['command']>): ReturnType<CLI['com
     .option('--seed <n>', 'Deterministic seed for --randomize')
     .option('--repeat <n>', 'Repeat each test N times for flake detection')
     .option('--timeout <ms>', 'Per-test timeout in milliseconds')
-    .option('--reporter <type>', 'Reporter: pretty | json | junit | github-actions')
+    .option('--reporter <type>', 'Reporter: pretty | json | junit | html | ndjson | github-actions')
+    .option('--report-path <file>', 'Output path for --reporter html')
     .option('--verbose', 'Enable verbose logging')
 }
 
@@ -56,9 +76,16 @@ async function handleRunTests(patterns: string[], options: TestCliOptions): Prom
     tag: options.tag,
     project: options.project,
     watch: Boolean(options.watch),
-    isolated: Boolean(options.isolated),
+    isolated: options.isolated !== undefined ? Boolean(options.isolated) : undefined,
     workers: options.workers !== undefined ? Number(options.workers) : undefined,
     shard: options.shard,
+    changed: Boolean(options.changed),
+    since: options.since,
+    failedOnly: Boolean(options.failed),
+    failedFirst: Boolean(options.failedFirst),
+    retries: options.retries !== undefined ? Number(options.retries) : undefined,
+    detectLeaks: Boolean(options.detectLeaks),
+    failOnLeak: Boolean(options.failOnLeak),
     bail: Boolean(options.bail),
     coverage: Boolean(options.coverage),
     updateSnapshots: Boolean(options.updateSnapshots),
@@ -67,6 +94,7 @@ async function handleRunTests(patterns: string[], options: TestCliOptions): Prom
     repeat: options.repeat !== undefined ? Number(options.repeat) : undefined,
     timeout: options.timeout !== undefined ? Number(options.timeout) : undefined,
     reporter: options.reporter,
+    reportPath: options.reportPath,
     verbose: Boolean(options.verbose),
   })
 
@@ -132,8 +160,53 @@ cli
   })
 
 cli
-  .command('setup-browser', 'Verify installed Chromium/Firefox browser binaries for CDP testing')
-  .action(() => {
+  .command('mutate [...files]', 'Run built-in mutation testing against source files')
+  .option('--changed', 'Mutate git-changed source files automatically')
+  .option('--since <ref>', 'Git base ref for --changed')
+  .option('--min-score <pct>', 'Fail if mutation score falls below percentage (default: 0)')
+  .option('--max-mutants <n>', 'Maximum mutants per file (default: 40)')
+  .action(async (files: string[], options: { changed?: boolean, since?: string, minScore?: string, maxMutants?: string }) => {
+    let targets = Array.isArray(files) ? files.filter(Boolean) : []
+    if (options.changed || targets.length === 0) {
+      const changed = await getGitChangedFiles(process.cwd(), options.since)
+      targets = changed.filter(f => /\.[cm]?[jt]sx?$/.test(f) && !/\.(?:test|spec)\./.test(f))
+    }
+    if (targets.length === 0) {
+      console.log('No source files to mutate.')
+      return
+    }
+    const summary = await runMutationTesting({
+      files: targets,
+      minScore: options.minScore ? Number(options.minScore) : 0,
+      maxMutantsPerFile: options.maxMutants ? Number(options.maxMutants) : 40,
+    })
+    console.log(formatMutationReport(summary))
+    if (!summary.passed)
+      process.exit(1)
+  })
+
+cli
+  .command('ui', 'Start Besting live interactive web test runner UI')
+  .option('--port <n>', 'Port to serve UI on (default: 51204)')
+  .action(async (options: { port?: string }) => {
+    const server = startUiServer({
+      port: options.port ? Number(options.port) : 51204,
+      runTests: async (patterns?: string[]) => runBesting({ patterns, isolated: true, reporter: 'pretty' }),
+    })
+    console.log(`Besting Live UI running at ${server.url}`)
+    await new Promise(() => {})
+  })
+
+cli
+  .command('setup-browser', 'Verify or auto-download Chromium/Chrome for Testing for CDP testing')
+  .option('--download', 'Download Chrome for Testing into ~/.besting/browsers')
+  .action(async (options: { download?: boolean }) => {
+    if (options.download) {
+      console.log('Downloading Chrome for Testing...')
+      const res = await downloadChromeForTesting()
+      console.log(`Chrome for Testing v${res.version} ready at ${res.executablePath}`)
+      return
+    }
     const chrome = findChrome()
     const firefox = findFirefox()
     if (chrome) {
@@ -145,7 +218,7 @@ cli
       return
     }
     console.log('No system Chrome/Chromium or Firefox found.')
-    console.log('Install Chrome or set BESTING_CHROME_PATH=/path/to/chrome, or use VirtualPage (zero browser download needed).')
+    console.log('Run `besting setup-browser --download` to install Chrome for Testing, or use VirtualPage (zero browser download needed).')
     process.exit(1)
   })
 

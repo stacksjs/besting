@@ -1,12 +1,14 @@
 /**
  * Besting Test Runner, Reporters, Doctor & Project Initializer
  */
-import type { BestingConfig, BestingReporter } from './types'
+import type { BestingConfig, BestingProjectConfig, BestingReporter } from './types'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 import process from 'node:process'
 import { findChrome, findFirefox } from './browser'
 import { resolveConfig } from './config'
+import { findAffectedTests, getGitChangedFiles } from './graph'
+import { formatNdjsonEvents, writeHtmlReport } from './html-report'
 import { runIsolated } from './isolated'
 import { terminateSubprocess } from './process'
 
@@ -26,8 +28,16 @@ export interface RunnerOptions {
   randomize?: boolean
   seed?: number
   repeat?: number
+  retries?: number
   timeout?: number
   reporter?: BestingReporter
+  reportPath?: string
+  changed?: boolean
+  since?: string
+  failedOnly?: boolean
+  failedFirst?: boolean
+  detectLeaks?: boolean
+  failOnLeak?: boolean
   verbose?: boolean
 }
 
@@ -38,6 +48,9 @@ export interface FileRunSummary {
   durationMs: number
   stdout: string
   stderr: string
+  attempts?: number
+  flaky?: boolean
+  leakWarning?: string
 }
 
 export interface RunSummary {
@@ -46,8 +59,17 @@ export interface RunSummary {
   totalFiles: number
   passedFiles: number
   failedFiles: number
+  flakyFiles?: number
   durationMs: number
   files: FileRunSummary[]
+  htmlReportPath?: string
+}
+
+export interface BestingRunCache {
+  updatedAt: string
+  durations: Record<string, number>
+  lastFailed: string[]
+  flaky: Record<string, number>
 }
 
 export interface DoctorReport {
@@ -105,6 +127,129 @@ export function applyShard<T>(items: T[], shard?: string): T[] {
   return items.filter((_item, i) => (i % total) === (index - 1))
 }
 
+/**
+ * Duration-balanced greedy bin-packing sharding using `.besting/cache.json`
+ * historical file runtimes to minimize slowest-shard CI tail latency.
+ */
+export function applyBalancedShard(
+  files: string[],
+  shard: string | undefined,
+  durations: Record<string, number> = {},
+  cwd: string = process.cwd(),
+): string[] {
+  if (!shard)
+    return files
+  const match = shard.match(/^(\d+)\/(\d+)$/)
+  if (!match)
+    throw new Error(`Invalid --shard format "${shard}". Expected "<index>/<total>" (e.g. "1/4").`)
+  const index = Number.parseInt(match[1], 10)
+  const total = Number.parseInt(match[2], 10)
+  if (index < 1 || total < 1 || index > total)
+    throw new Error(`Invalid --shard range "${shard}".`)
+
+  const hasTiming = Object.keys(durations).length > 0
+  if (!hasTiming)
+    return applyShard(files, shard)
+
+  const bins: Array<{ load: number, items: string[] }> = Array.from({ length: total }, () => ({ load: 0, items: [] }))
+  const weighted = files.map((file) => {
+    const rel = path.relative(cwd, file).replaceAll('\\', '/')
+    const weight = durations[rel] ?? durations[file] ?? 250
+    return { file, weight }
+  }).sort((a, b) => b.weight - a.weight)
+
+  for (const item of weighted) {
+    let minBin = bins[0]
+    for (let i = 1; i < bins.length; i++) {
+      if (bins[i].load < minBin.load)
+        minBin = bins[i]
+    }
+    minBin.items.push(item.file)
+    minBin.load += item.weight
+  }
+
+  return bins[index - 1].items.sort()
+}
+
+export function loadRunCache(cwd: string = process.cwd()): BestingRunCache {
+  const cachePath = path.join(path.resolve(cwd), '.besting/cache.json')
+  if (!fs.existsSync(cachePath))
+    return { updatedAt: '', durations: {}, lastFailed: [], flaky: {} }
+  try {
+    return JSON.parse(fs.readFileSync(cachePath, 'utf8')) as BestingRunCache
+  }
+  catch {
+    return { updatedAt: '', durations: {}, lastFailed: [], flaky: {} }
+  }
+}
+
+export function saveRunCache(cwd: string, summary: RunSummary): void {
+  const cachePath = path.join(path.resolve(cwd), '.besting/cache.json')
+  const prev = loadRunCache(cwd)
+  const durations = { ...prev.durations }
+  const flaky = { ...prev.flaky }
+  const lastFailed: string[] = []
+
+  for (const f of summary.files) {
+    if (f.file === '.')
+      continue
+    durations[f.file] = Math.round(f.durationMs)
+    if (!f.passed)
+      lastFailed.push(f.file)
+    if (f.flaky)
+      flaky[f.file] = (flaky[f.file] ?? 0) + 1
+  }
+
+  try {
+    fs.mkdirSync(path.dirname(cachePath), { recursive: true })
+    fs.writeFileSync(cachePath, `${JSON.stringify({
+      updatedAt: new Date().toISOString(),
+      durations,
+      lastFailed,
+      flaky,
+    } satisfies BestingRunCache, null, 2)}\n`, 'utf8')
+  }
+  catch {}
+}
+
+async function runZigProject(proj: BestingProjectConfig, cwd: string, reporter: BestingReporter): Promise<RunSummary> {
+  const started = performance.now()
+  const projectCwd = proj.cwd ? path.resolve(cwd, proj.cwd) : cwd
+  const zigBin = process.env.CRAFT_ZIG || process.env.ZIG_BIN || 'zig'
+  // Strictly bound concurrency to 1-2 jobs for workstation safety
+  const jobs = Math.max(1, Math.min(proj.jobs ?? proj.workers ?? 2, 2))
+  const proc = Bun.spawn([zigBin, 'build', 'test', `-j${jobs}`], {
+    cwd: projectCwd,
+    stdout: 'pipe',
+    stderr: 'pipe',
+  })
+  const stdout = await new Response(proc.stdout).text()
+  const stderr = await new Response(proc.stderr).text()
+  const exitCode = await proc.exited
+  await terminateSubprocess(proc, 300)
+
+  const summary: RunSummary = {
+    passed: exitCode === 0,
+    exitCode,
+    totalFiles: 1,
+    passedFiles: exitCode === 0 ? 1 : 0,
+    failedFiles: exitCode === 0 ? 0 : 1,
+    flakyFiles: 0,
+    durationMs: performance.now() - started,
+    files: [{
+      file: `${proj.name} (zig build test -j${jobs})`,
+      passed: exitCode === 0,
+      exitCode,
+      durationMs: performance.now() - started,
+      stdout,
+      stderr,
+    }],
+  }
+
+  emitReport(summary, reporter)
+  return summary
+}
+
 export function formatJunitXml(summary: RunSummary): string {
   const cases = summary.files.map((f) => {
     const name = f.file.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;')
@@ -156,22 +301,67 @@ export async function runBesting(options: RunnerOptions = {}): Promise<RunSummar
   }
 
   let patterns = options.patterns ?? []
+  let activeProject: BestingProjectConfig | undefined
   if (options.project && cfg.projects) {
-    const proj = cfg.projects.find(p => p.name === options.project)
-    if (!proj)
+    activeProject = cfg.projects.find(p => p.name === options.project)
+    if (!activeProject)
       throw new Error(`Unknown Besting project "${options.project}". Defined projects: ${cfg.projects.map(p => p.name).join(', ')}`)
-    if (proj.onlyOn && !proj.onlyOn.includes(process.platform as 'darwin' | 'linux' | 'win32')) {
-      return { passed: true, exitCode: 0, totalFiles: 0, passedFiles: 0, failedFiles: 0, durationMs: 0, files: [] }
+    if (activeProject.onlyOn && !activeProject.onlyOn.includes(process.platform as 'darwin' | 'linux' | 'win32')) {
+      return { passed: true, exitCode: 0, totalFiles: 0, passedFiles: 0, failedFiles: 0, flakyFiles: 0, durationMs: 0, files: [] }
     }
-    patterns = proj.include
+    if (activeProject.runner === 'zig')
+      return await runZigProject(activeProject, cwd, reporter)
+    if (activeProject.runner === 'typecheck') {
+      const code = await runTypecheck(activeProject.cwd ? path.resolve(cwd, activeProject.cwd) : cwd)
+      return {
+        passed: code === 0,
+        exitCode: code,
+        totalFiles: 1,
+        passedFiles: code === 0 ? 1 : 0,
+        failedFiles: code === 0 ? 0 : 1,
+        flakyFiles: 0,
+        durationMs: performance.now() - started,
+        files: [{ file: `${activeProject.name} (typecheck)`, passed: code === 0, exitCode: code, durationMs: performance.now() - started, stdout: '', stderr: '' }],
+      }
+    }
+    patterns = activeProject.include
   }
 
-  const useIsolated = options.isolated ?? cfg.isolated ?? false
+  // Git-diff + static import-graph `--changed` test selection
+  if (options.changed) {
+    const changedFiles = await getGitChangedFiles(cwd, options.since)
+    const affected = findAffectedTests(changedFiles, cwd)
+    if (affected.length === 0) {
+      return { passed: true, exitCode: 0, totalFiles: 0, passedFiles: 0, failedFiles: 0, flakyFiles: 0, durationMs: performance.now() - started, files: [] }
+    }
+    patterns = affected.map(f => path.relative(cwd, f).replaceAll('\\', '/'))
+  }
+
+  const runCache = loadRunCache(cwd)
+  const retries = options.retries ?? cfg.retries ?? 0
+  const detectLeaks = options.detectLeaks ?? cfg.detectLeaks ?? false
+  const useIsolated = options.isolated
+    ?? cfg.isolated
+    ?? Boolean(options.shard || options.failedOnly || options.failedFirst || retries > 0 || detectLeaks || reporter === 'html' || reporter === 'ndjson')
 
   // Isolated mode: run each test file in its own Bun process with bounded workers
-  if (useIsolated || options.shard) {
-    const discovered = applyShard(discoverTestFiles(cwd, patterns), options.shard)
-    const workers = Math.max(1, Math.min(options.workers ?? cfg.workers ?? 2, 4))
+  if (useIsolated) {
+    let discovered = discoverTestFiles(cwd, patterns)
+    if (options.failedOnly) {
+      const failedSet = new Set(runCache.lastFailed)
+      discovered = discovered.filter(f => failedSet.has(path.relative(cwd, f).replaceAll('\\', '/')))
+    }
+    else if (options.failedFirst && runCache.lastFailed.length > 0) {
+      const failedSet = new Set(runCache.lastFailed)
+      discovered.sort((a, b) => {
+        const aFail = failedSet.has(path.relative(cwd, a).replaceAll('\\', '/')) ? 0 : 1
+        const bFail = failedSet.has(path.relative(cwd, b).replaceAll('\\', '/')) ? 0 : 1
+        return aFail - bFail
+      })
+    }
+
+    discovered = applyBalancedShard(discovered, options.shard, runCache.durations, cwd)
+    const workers = Math.max(1, Math.min(options.workers ?? cfg.workers ?? 2, 2))
     const bunExtraArgs = buildBunTestArgs(options, cfg).slice(1)
     const results: FileRunSummary[] = []
     let cursor = 0
@@ -181,21 +371,47 @@ export async function runBesting(options: RunnerOptions = {}): Promise<RunSummar
       while (cursor < discovered.length && !shouldBail) {
         const file = discovered[cursor++]
         const rel = path.relative(cwd, file).replaceAll('\\', '/')
-        const res = await runIsolated(file, {
+        const rssBefore = detectLeaks ? process.memoryUsage().rss : 0
+        let attempts = 0
+        let lastRes = await runIsolated(file, {
           cwd,
           mode: 'test',
           args: bunExtraArgs,
           env,
           timeoutMs: (options.timeout ?? cfg.timeout ?? 30_000) * 4,
         })
-        const passed = res.code === 0 && !res.timedOut
+        attempts++
+
+        while ((lastRes.code !== 0 || lastRes.timedOut) && attempts <= retries) {
+          lastRes = await runIsolated(file, {
+            cwd,
+            mode: 'test',
+            args: bunExtraArgs,
+            env,
+            timeoutMs: (options.timeout ?? cfg.timeout ?? 30_000) * 4,
+          })
+          attempts++
+        }
+
+        const rssDeltaMb = detectLeaks ? (process.memoryUsage().rss - rssBefore) / (1024 * 1024) : 0
+        const leakWarning = detectLeaks && rssDeltaMb > 50
+          ? `Retained RSS grew by ${rssDeltaMb.toFixed(1)} MB during ${rel}`
+          : undefined
+
+        const rawPassed = lastRes.code === 0 && !lastRes.timedOut
+        const passed = rawPassed && !(options.failOnLeak && leakWarning)
+        const flaky = rawPassed && attempts > 1
+
         results.push({
           file: rel,
           passed,
-          exitCode: res.code,
-          durationMs: res.durationMs,
-          stdout: res.stdout,
-          stderr: res.stderr,
+          exitCode: lastRes.code,
+          durationMs: lastRes.durationMs,
+          stdout: lastRes.stdout,
+          stderr: lastRes.stderr,
+          attempts,
+          flaky,
+          ...(leakWarning ? { leakWarning } : {}),
         })
         if (!passed && (options.bail || cfg.bail))
           shouldBail = true
@@ -205,17 +421,20 @@ export async function runBesting(options: RunnerOptions = {}): Promise<RunSummar
     await Promise.all(Array.from({ length: Math.min(workers, Math.max(1, discovered.length)) }, () => runWorker()))
 
     const failedFiles = results.filter(r => !r.passed).length
+    const flakyFiles = results.filter(r => r.flaky).length
     const summary: RunSummary = {
       passed: failedFiles === 0,
       exitCode: failedFiles === 0 ? 0 : 1,
       totalFiles: results.length,
       passedFiles: results.length - failedFiles,
       failedFiles,
+      flakyFiles,
       durationMs: performance.now() - started,
       files: results,
     }
 
-    emitReport(summary, reporter)
+    saveRunCache(cwd, summary)
+    emitReport(summary, reporter, options.reportPath ?? path.join(cwd, '.besting/report/index.html'))
     return summary
   }
 
@@ -264,7 +483,7 @@ export async function runBesting(options: RunnerOptions = {}): Promise<RunSummar
   return summary
 }
 
-function emitReport(summary: RunSummary, reporter: BestingReporter): void {
+function emitReport(summary: RunSummary, reporter: BestingReporter, htmlOutPath?: string): void {
   if (reporter === 'json') {
     // eslint-disable-next-line no-console
     console.log(JSON.stringify(summary, null, 2))
@@ -273,6 +492,17 @@ function emitReport(summary: RunSummary, reporter: BestingReporter): void {
   if (reporter === 'junit') {
     // eslint-disable-next-line no-console
     console.log(formatJunitXml(summary))
+    return
+  }
+  if (reporter === 'ndjson') {
+    process.stdout.write(formatNdjsonEvents(summary))
+    return
+  }
+  if (reporter === 'html') {
+    const out = writeHtmlReport(summary, htmlOutPath ?? '.besting/report/index.html')
+    summary.htmlReportPath = out
+    // eslint-disable-next-line no-console
+    console.log(`HTML report written to ${out}`)
     return
   }
   if (reporter === 'github-actions') {
@@ -287,12 +517,22 @@ function emitReport(summary: RunSummary, reporter: BestingReporter): void {
 
   for (const f of summary.files) {
     const icon = f.passed ? '\x1B[32mPASS\x1B[0m' : '\x1B[31mFAIL\x1B[0m'
+    const flakyBadge = f.flaky ? ' \x1B[33m[FLAKY]\x1B[0m' : ''
     // eslint-disable-next-line no-console
-    console.log(`${icon} ${f.file} (${f.durationMs.toFixed(0)}ms)`)
+    console.log(`${icon}${flakyBadge} ${f.file} (${f.durationMs.toFixed(0)}ms)`)
+    if (f.leakWarning) {
+      // eslint-disable-next-line no-console
+      console.warn(`\x1B[33mWARN\x1B[0m ${f.leakWarning}`)
+    }
     if (!f.passed && (f.stderr || f.stdout)) {
       // eslint-disable-next-line no-console
       console.error(f.stderr || f.stdout)
     }
+  }
+
+  if ((summary.flakyFiles ?? 0) > 0) {
+    // eslint-disable-next-line no-console
+    console.log(`\x1B[33mFLAKY SUMMARY:\x1B[0m ${summary.flakyFiles} file(s) failed initially and passed on retry.`)
   }
 }
 
