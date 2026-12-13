@@ -725,6 +725,7 @@ export class CraftApp implements AsyncDisposable {
 
   async setAppearance(mode: 'dark' | 'light'): Promise<this> {
     await this.runAction({ action: 'appearance', value: mode }, `setAppearance(${mode})`)
+    await this.waitUntil(() => this.snapshot()?.appearance === mode, `appearance "${mode}"`, 5000)
     return this
   }
 
