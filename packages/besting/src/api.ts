@@ -1,0 +1,832 @@
+/**
+ * Laravel-Inspired HTTP / API Testing & Outbound HTTP Faking (`besting/http`)
+ *
+ * Works seamlessly against live URLs OR in-process `fetch` handlers
+ * (`http(app.fetch)` or `http('http://localhost:3000')`) with zero socket
+ * overhead, buffered synchronous-chaining assertions, AssertableJson,
+ * OpenAPI validation, CookieJar sessions, and `http.fake()`.
+ */
+import type { AssertableJsonCallback, JsonStructure } from './assertable-json'
+import type { CookieExpectOptions, ParsedCookie } from './cookie'
+import type { StandardSchemaLike } from './test'
+import { afterEach } from 'bun:test'
+import {
+  AssertableJson,
+  assertJsonMatchesStructure,
+  containsJsonFragment,
+  deepEqual,
+  isJsonSubset,
+  resolveJsonPath,
+} from './assertable-json'
+import { CookieAssertion, CookieJar, extractSetCookies } from './cookie'
+
+export type FetchHandler = (request: Request) => Response | Promise<Response>
+export type ApiTarget = string | FetchHandler | { fetch: FetchHandler }
+
+export interface OpenApiSpecLike {
+  paths?: Record<string, Record<string, {
+    responses?: Record<string, {
+      content?: Record<string, {
+        schema?: Record<string, unknown>
+      }>
+    }>
+  }>>
+}
+
+export type ValidationErrorExpectation =
+  | string
+  | readonly string[]
+  | Record<string, string | RegExp | readonly (string | RegExp)[]>
+
+// =============================================================================
+// Buffered TestResponse with Synchronous Fluent Assertions
+// =============================================================================
+
+export class TestResponse {
+  readonly raw: Response
+  readonly status: number
+  readonly ok: boolean
+  readonly headers: Headers
+  readonly url: string
+  readonly method: string
+  readonly bodyText: string
+  private readonly parsedJson: { ok: boolean, value: unknown }
+  private readonly cookiesList: ParsedCookie[]
+
+  constructor(raw: Response, bodyText: string, method: string, url: string) {
+    this.raw = raw
+    this.status = raw.status
+    this.ok = raw.ok
+    this.headers = raw.headers
+    this.method = method
+    this.url = url
+    this.bodyText = bodyText
+    this.cookiesList = extractSetCookies(raw.headers)
+    try {
+      this.parsedJson = { ok: true, value: bodyText.trim() ? JSON.parse(bodyText) : null }
+    }
+    catch {
+      this.parsedJson = { ok: false, value: null }
+    }
+  }
+
+  static async from(raw: Response, method: string = 'GET', url: string = ''): Promise<TestResponse> {
+    const text = await raw.clone().text()
+    return new TestResponse(raw, text, method, url)
+  }
+
+  text(): string {
+    return this.bodyText
+  }
+
+  json<T = any>(): T {
+    if (!this.parsedJson.ok)
+      throw new Error(`Response from ${this.method} ${this.url} is not valid JSON:\n${this.bodyText.slice(0, 300)}`)
+    return this.parsedJson.value as T
+  }
+
+  cookies(): ParsedCookie[] {
+    return this.cookiesList
+  }
+
+  cookie(name: string): ParsedCookie | undefined {
+    return this.cookiesList.find(c => c.name === name)
+  }
+
+  // --- Status assertions ---
+
+  assertStatus(expected: number): this {
+    if (this.status !== expected)
+      throw new Error(`Expected HTTP ${expected} from ${this.method} ${this.url}, got ${this.status}.\nBody: ${this.bodyText.slice(0, 400)}`)
+    return this
+  }
+
+  assertOk(): this {
+    if (!this.ok)
+      throw new Error(`Expected 2xx response from ${this.method} ${this.url}, got HTTP ${this.status}.\nBody: ${this.bodyText.slice(0, 400)}`)
+    return this
+  }
+
+  assertSuccessful(): this {
+    return this.assertOk()
+  }
+
+  assertCreated(): this {
+    return this.assertStatus(201)
+  }
+
+  assertAccepted(): this {
+    return this.assertStatus(202)
+  }
+
+  assertNoContent(): this {
+    return this.assertStatus(204)
+  }
+
+  assertBadRequest(): this {
+    return this.assertStatus(400)
+  }
+
+  assertUnauthorized(): this {
+    return this.assertStatus(401)
+  }
+
+  assertForbidden(): this {
+    return this.assertStatus(403)
+  }
+
+  assertNotFound(): this {
+    return this.assertStatus(404)
+  }
+
+  assertUnprocessable(): this {
+    return this.assertStatus(422)
+  }
+
+  assertServerError(): this {
+    if (this.status < 500 || this.status >= 600)
+      throw new Error(`Expected 5xx status from ${this.method} ${this.url}, got ${this.status}.`)
+    return this
+  }
+
+  assertRedirect(location?: string | RegExp): this {
+    if (this.status < 300 || this.status >= 400)
+      throw new Error(`Expected 3xx redirect from ${this.method} ${this.url}, got ${this.status}.`)
+    const actual = this.headers.get('location')
+    if (!actual)
+      throw new Error(`Expected redirect response to include a Location header.`)
+    if (location !== undefined) {
+      if (location instanceof RegExp) {
+        if (!location.test(actual))
+          throw new Error(`Expected redirect Location "${actual}" to match ${location}.`)
+      }
+      else if (actual !== location && !actual.endsWith(location)) {
+        throw new Error(`Expected redirect Location "${location}", got "${actual}".`)
+      }
+    }
+    return this
+  }
+
+  // --- Header & cookie assertions ---
+
+  assertHeader(name: string, expected?: string | RegExp): this {
+    const actual = this.headers.get(name)
+    if (actual === null)
+      throw new Error(`Expected header "${name}" to be present on ${this.method} ${this.url}.`)
+    if (expected !== undefined) {
+      if (expected instanceof RegExp) {
+        if (!expected.test(actual))
+          throw new Error(`Expected header "${name}" ("${actual}") to match ${expected}.`)
+      }
+      else if (actual !== expected && !actual.includes(expected)) {
+        throw new Error(`Expected header "${name}" to equal/include "${expected}", got "${actual}".`)
+      }
+    }
+    return this
+  }
+
+  assertHeaderMissing(name: string): this {
+    if (this.headers.has(name))
+      throw new Error(`Expected header "${name}" to be missing, but got "${this.headers.get(name)}".`)
+    return this
+  }
+
+  assertCookie(name: string, options?: CookieExpectOptions): this {
+    const found = this.cookie(name)
+    if (!found)
+      throw new Error(`Expected Set-Cookie "${name}" on response from ${this.method} ${this.url}.`)
+    const assertion = new CookieAssertion(found)
+    if (options?.value !== undefined)
+      assertion.assertValue(options.value)
+    if (options?.httpOnly !== undefined)
+      assertion.assertHttpOnly(options.httpOnly)
+    if (options?.secure !== undefined)
+      assertion.assertSecure(options.secure)
+    if (options?.sameSite !== undefined)
+      assertion.assertSameSite(options.sameSite)
+    if (options?.path !== undefined)
+      assertion.assertPath(options.path)
+    if (options?.domain !== undefined)
+      assertion.assertDomain(options.domain)
+    if (options?.maxAge !== undefined)
+      assertion.assertMaxAge(options.maxAge)
+    if (options?.expired)
+      assertion.assertExpired()
+    return this
+  }
+
+  assertCookieMissing(name: string): this {
+    if (this.cookie(name))
+      throw new Error(`Expected Set-Cookie "${name}" to be missing.`)
+    return this
+  }
+
+  // --- Body text assertions ---
+
+  assertSee(text: string): this {
+    if (!this.bodyText.includes(text))
+      throw new Error(`Expected response body to contain "${text}".`)
+    return this
+  }
+
+  assertDontSee(text: string): this {
+    if (this.bodyText.includes(text))
+      throw new Error(`Did not expect response body to contain "${text}".`)
+    return this
+  }
+
+  // --- JSON assertions ---
+
+  assertJson(expectedOrCallback: Record<string, unknown> | AssertableJsonCallback): this {
+    const data = this.json()
+    if (typeof expectedOrCallback === 'function') {
+      const aj = new AssertableJson(data)
+      expectedOrCallback(aj)
+      aj.interacted()
+      return this
+    }
+    if (!isJsonSubset(data, expectedOrCallback))
+      throw new Error(`Expected JSON ${JSON.stringify(data)} to match subset ${JSON.stringify(expectedOrCallback)}.`)
+    return this
+  }
+
+  assertExactJson(expected: unknown): this {
+    const data = this.json()
+    if (!deepEqual(data, expected))
+      throw new Error(`Expected exact JSON ${JSON.stringify(expected)}, got ${JSON.stringify(data)}.`)
+    return this
+  }
+
+  assertJsonPath(dotPath: string, expected?: unknown): this {
+    const data = this.json()
+    const { exists, value } = resolveJsonPath(data, dotPath)
+    if (!exists)
+      throw new Error(`Expected JSON path "${dotPath}" to exist.`)
+    if (expected !== undefined && !deepEqual(value, expected))
+      throw new Error(`Expected JSON path "${dotPath}" to equal ${JSON.stringify(expected)}, got ${JSON.stringify(value)}.`)
+    return this
+  }
+
+  assertJsonMissingPath(dotPath: string): this {
+    const data = this.json()
+    if (resolveJsonPath(data, dotPath).exists)
+      throw new Error(`Expected JSON path "${dotPath}" to be missing.`)
+    return this
+  }
+
+  assertJsonFragment(fragment: Record<string, unknown>): this {
+    const data = this.json()
+    if (!containsJsonFragment(data, fragment))
+      throw new Error(`Expected JSON to contain fragment ${JSON.stringify(fragment)}.`)
+    return this
+  }
+
+  assertJsonStructure(structure: JsonStructure): this {
+    assertJsonMatchesStructure(this.json(), structure)
+    return this
+  }
+
+  assertJsonCount(expected: number, dotPath?: string): this {
+    const target = dotPath ? resolveJsonPath(this.json(), dotPath).value : this.json()
+    const count = Array.isArray(target)
+      ? target.length
+      : (target && typeof target === 'object' ? Object.keys(target).length : -1)
+    if (count !== expected)
+      throw new Error(`Expected JSON count at "${dotPath ?? '<root>'}" to be ${expected}, got ${count}.`)
+    return this
+  }
+
+  assertValidationErrors(expected: ValidationErrorExpectation, key: string = 'errors'): this {
+    const data = this.json<Record<string, unknown>>()
+    const bag = (data?.[key] ?? data) as Record<string, unknown>
+    if (!bag || typeof bag !== 'object')
+      throw new Error(`Expected validation error bag at "${key}".`)
+
+    if (typeof expected === 'string') {
+      if (!(expected in bag))
+        throw new Error(`Expected validation error for field "${expected}". Got fields: ${Object.keys(bag).join(', ')}`)
+      return this
+    }
+
+    if (Array.isArray(expected)) {
+      for (const field of expected) {
+        if (!(field in bag))
+          throw new Error(`Expected validation error for field "${field}". Got fields: ${Object.keys(bag).join(', ')}`)
+      }
+      return this
+    }
+
+    for (const [field, rule] of Object.entries(expected)) {
+      if (!(field in bag))
+        throw new Error(`Expected validation error for field "${field}".`)
+      const rawMsgs = Array.isArray(bag[field]) ? bag[field] as unknown[] : [bag[field]]
+      const msgs = rawMsgs.map(String)
+      const patterns = Array.isArray(rule) ? rule : [rule]
+      for (const pat of patterns) {
+        const matched = pat instanceof RegExp
+          ? msgs.some(m => pat.test(m))
+          : msgs.some(m => m.includes(String(pat)))
+        if (!matched)
+          throw new Error(`Expected validation error for "${field}" to match ${String(pat)}, got [${msgs.join(', ')}].`)
+      }
+    }
+    return this
+  }
+
+  assertMatchesSchema(schema: StandardSchemaLike): this {
+    const data = this.json()
+    const res = schema['~standard'].validate(data)
+    if (res && typeof (res as Promise<unknown>).then === 'function')
+      throw new Error('Async Standard Schema validation is not supported inside assertMatchesSchema().')
+    const issues = (res as { issues?: ReadonlyArray<{ message: string }> }).issues ?? []
+    if (issues.length > 0)
+      throw new Error(`Response schema validation failed:\n  ${issues.map(i => i.message).join('\n  ')}`)
+    return this
+  }
+
+  assertMatchesOpenApi(spec: OpenApiSpecLike, pathTemplate?: string): this {
+    const pathname = pathTemplate ?? new URL(this.url || 'http://localhost/').pathname
+    const paths = spec.paths ?? {}
+    const entry = paths[pathname]
+    if (!entry)
+      throw new Error(`OpenAPI spec has no path entry for "${pathname}".`)
+    const op = entry[this.method.toLowerCase()]
+    if (!op)
+      throw new Error(`OpenAPI spec has no "${this.method}" operation at "${pathname}".`)
+    const responses = op.responses ?? {}
+    const statusSpec = responses[String(this.status)] ?? responses.default
+    if (!statusSpec)
+      throw new Error(`OpenAPI spec for ${this.method} ${pathname} does not document status ${this.status}.`)
+    const schema = statusSpec.content?.['application/json']?.schema
+    if (schema && this.parsedJson.ok) {
+      const data = this.parsedJson.value
+      if (schema.type === 'object' && (data === null || typeof data !== 'object' || Array.isArray(data)))
+        throw new Error(`OpenAPI schema expects JSON object for ${this.method} ${pathname} (${this.status}).`)
+      if (schema.type === 'array' && !Array.isArray(data))
+        throw new Error(`OpenAPI schema expects JSON array for ${this.method} ${pathname} (${this.status}).`)
+      if (Array.isArray(schema.required) && data && typeof data === 'object') {
+        for (const reqKey of schema.required as string[]) {
+          if (!(reqKey in (data as Record<string, unknown>)))
+            throw new Error(`OpenAPI schema requires property "${reqKey}" on ${this.method} ${pathname} (${this.status}).`)
+        }
+      }
+    }
+    return this
+  }
+}
+
+export async function assertResponse(response: Response): Promise<TestResponse> {
+  return TestResponse.from(response)
+}
+
+// =============================================================================
+// Fluent HTTP Client (`api` / `http`)
+// =============================================================================
+
+export class HttpTestClient {
+  private readonly baseUrl: string
+  private readonly handler: FetchHandler | null
+  private readonly defaultHeaders: Record<string, string>
+  private readonly queryParams: Record<string, string>
+  private readonly jar: CookieJar
+  private redirectMode: RequestRedirect
+  private timeoutMs?: number
+  private statefulSession: boolean
+
+  constructor(
+    target: ApiTarget,
+    options: {
+      headers?: Record<string, string>
+      query?: Record<string, string>
+      jar?: CookieJar
+      redirect?: RequestRedirect
+      timeoutMs?: number
+      stateful?: boolean
+    } = {},
+  ) {
+    if (typeof target === 'string') {
+      this.baseUrl = target.replace(/\/$/, '')
+      this.handler = null
+    }
+    else if (typeof target === 'function') {
+      this.baseUrl = 'http://localhost'
+      this.handler = target
+    }
+    else {
+      this.baseUrl = 'http://localhost'
+      this.handler = target.fetch.bind(target)
+    }
+    this.defaultHeaders = { ...(options.headers ?? {}) }
+    this.queryParams = { ...(options.query ?? {}) }
+    this.jar = options.jar ?? new CookieJar()
+    this.redirectMode = options.redirect ?? 'manual'
+    this.timeoutMs = options.timeoutMs
+    this.statefulSession = options.stateful ?? false
+  }
+
+  private clone(overrides: Partial<{
+    headers: Record<string, string>
+    query: Record<string, string>
+    redirect: RequestRedirect
+    timeoutMs: number
+    stateful: boolean
+  }> = {}): HttpTestClient {
+    return new HttpTestClient(this.handler ?? this.baseUrl, {
+      headers: { ...this.defaultHeaders, ...(overrides.headers ?? {}) },
+      query: { ...this.queryParams, ...(overrides.query ?? {}) },
+      jar: this.jar,
+      redirect: overrides.redirect ?? this.redirectMode,
+      timeoutMs: overrides.timeoutMs ?? this.timeoutMs,
+      stateful: overrides.stateful ?? this.statefulSession,
+    })
+  }
+
+  withHeaders(headers: Record<string, string>): HttpTestClient {
+    return this.clone({ headers })
+  }
+
+  withHeader(name: string, value: string): HttpTestClient {
+    return this.clone({ headers: { [name]: value } })
+  }
+
+  acceptJson(): HttpTestClient {
+    return this.clone({ headers: { Accept: 'application/json' } })
+  }
+
+  withToken(token: string, scheme: string = 'Bearer'): HttpTestClient {
+    return this.clone({ headers: { Authorization: `${scheme} ${token}` } })
+  }
+
+  withBearer(token: string): HttpTestClient {
+    return this.withToken(token, 'Bearer')
+  }
+
+  withBasicAuth(username: string, password: string): HttpTestClient {
+    const encoded = Buffer.from(`${username}:${password}`).toString('base64')
+    return this.clone({ headers: { Authorization: `Basic ${encoded}` } })
+  }
+
+  as(user: { id?: string | number, email?: string, token?: string, role?: string } | string): HttpTestClient {
+    if (typeof user === 'string')
+      return this.withBearer(user)
+    if (user.token)
+      return this.withBearer(user.token)
+    const headers: Record<string, string> = {}
+    if (user.id !== undefined)
+      headers['X-Test-User-Id'] = String(user.id)
+    if (user.email)
+      headers['X-Test-User-Email'] = user.email
+    if (user.role)
+      headers['X-Test-User-Role'] = user.role
+    return this.clone({ headers })
+  }
+
+  actingAs(user: { id?: string | number, email?: string, token?: string, role?: string } | string): HttpTestClient {
+    return this.as(user)
+  }
+
+  withCookies(cookies: Record<string, string>): HttpTestClient {
+    const next = this.clone()
+    for (const [k, v] of Object.entries(cookies))
+      next.jar.set(k, v)
+    return next
+  }
+
+  withCookie(name: string, value: string): HttpTestClient {
+    return this.withCookies({ [name]: value })
+  }
+
+  withCsrf(token: string = 'test-csrf-token'): HttpTestClient {
+    return this.withCookie('XSRF-TOKEN', token).withHeader('X-CSRF-TOKEN', token)
+  }
+
+  withQuery(params: Record<string, string | number | boolean>): HttpTestClient {
+    const mapped: Record<string, string> = {}
+    for (const [k, v] of Object.entries(params))
+      mapped[k] = String(v)
+    return this.clone({ query: mapped })
+  }
+
+  followRedirects(follow: boolean = true): HttpTestClient {
+    return this.clone({ redirect: follow ? 'follow' : 'manual' })
+  }
+
+  timeout(ms: number): HttpTestClient {
+    return this.clone({ timeoutMs: ms })
+  }
+
+  cookies(): CookieJar {
+    return this.jar
+  }
+
+  private buildUrl(pathname: string): string {
+    const full = /^https?:\/\//i.test(pathname)
+      ? pathname
+      : `${this.baseUrl}${pathname.startsWith('/') ? pathname : `/${pathname}`}`
+    const u = new URL(full)
+    for (const [k, v] of Object.entries(this.queryParams))
+      u.searchParams.set(k, v)
+    return u.toString()
+  }
+
+  async request(method: string, pathname: string, body?: unknown, init: RequestInit = {}): Promise<TestResponse> {
+    const targetUrl = this.buildUrl(pathname)
+    const headers = new Headers(this.defaultHeaders)
+    if (init.headers) {
+      new Headers(init.headers).forEach((v, k) => headers.set(k, v))
+    }
+
+    const cookieHeader = this.jar.toHeader()
+    if (cookieHeader && !headers.has('Cookie'))
+      headers.set('Cookie', cookieHeader)
+
+    let reqBody: BodyInit | undefined
+    if (body !== undefined && body !== null) {
+      if (typeof body === 'string' || body instanceof FormData || body instanceof Uint8Array || body instanceof Blob) {
+        reqBody = body as BodyInit
+      }
+      else {
+        if (!headers.has('Content-Type'))
+          headers.set('Content-Type', 'application/json')
+        reqBody = JSON.stringify(body)
+      }
+    }
+
+    const req = new Request(targetUrl, {
+      ...init,
+      method: method.toUpperCase(),
+      headers,
+      body: reqBody,
+      redirect: this.redirectMode,
+    })
+
+    let raw: Response
+    if (this.handler) {
+      raw = await this.handler(req)
+    }
+    else if (this.timeoutMs) {
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), this.timeoutMs)
+      try {
+        raw = await fetch(req, { signal: controller.signal })
+      }
+      finally {
+        clearTimeout(timer)
+      }
+    }
+    else {
+      raw = await fetch(req)
+    }
+
+    if (this.statefulSession)
+      this.jar.ingest(raw.headers)
+
+    return TestResponse.from(raw, method.toUpperCase(), targetUrl)
+  }
+
+  get(pathname: string, init?: RequestInit): Promise<TestResponse> {
+    return this.request('GET', pathname, undefined, init)
+  }
+
+  post(pathname: string, body?: unknown, init?: RequestInit): Promise<TestResponse> {
+    return this.request('POST', pathname, body, init)
+  }
+
+  put(pathname: string, body?: unknown, init?: RequestInit): Promise<TestResponse> {
+    return this.request('PUT', pathname, body, init)
+  }
+
+  patch(pathname: string, body?: unknown, init?: RequestInit): Promise<TestResponse> {
+    return this.request('PATCH', pathname, body, init)
+  }
+
+  delete(pathname: string, body?: unknown, init?: RequestInit): Promise<TestResponse> {
+    return this.request('DELETE', pathname, body, init)
+  }
+
+  head(pathname: string, init?: RequestInit): Promise<TestResponse> {
+    return this.request('HEAD', pathname, undefined, init)
+  }
+
+  options(pathname: string, init?: RequestInit): Promise<TestResponse> {
+    return this.request('OPTIONS', pathname, undefined, init)
+  }
+}
+
+// =============================================================================
+// Outbound HTTP Faking (`http.fake` / `httpFake`)
+// =============================================================================
+
+export interface RecordedHttpExchange {
+  request: Request
+  url: string
+  method: string
+  headers: Headers
+  bodyText: string
+  response: Response
+}
+
+export type HttpFakeResponder =
+  | Response
+  | Record<string, unknown>
+  | string
+  | ((request: Request) => Response | Promise<Response>)
+  | HttpResponseSequence
+
+export class HttpResponseSequence {
+  private readonly items: Array<Response | (() => Response)> = []
+  private fallback: Response | null = null
+
+  push(body?: unknown, status: number = 200, headers: Record<string, string> = {}): this {
+    this.items.push(makeFakeResponse(body, status, headers))
+    return this
+  }
+
+  pushStatus(status: number, headers: Record<string, string> = {}): this {
+    this.items.push(new Response('', { status, headers }))
+    return this
+  }
+
+  whenEmpty(response: Response): this {
+    this.fallback = response
+    return this
+  }
+
+  next(): Response {
+    const item = this.items.shift()
+    if (item)
+      return typeof item === 'function' ? item() : item.clone()
+    if (this.fallback)
+      return this.fallback.clone()
+    throw new Error('HttpResponseSequence exhausted with no more queued responses.')
+  }
+}
+
+function makeFakeResponse(body?: unknown, status: number = 200, headers: Record<string, string> = {}): Response {
+  if (body instanceof Response)
+    return body
+  const hdrs = new Headers(headers)
+  if (body === undefined || body === null)
+    return new Response(null, { status, headers: hdrs })
+  if (typeof body === 'string')
+    return new Response(body, { status, headers: hdrs })
+  if (!hdrs.has('Content-Type'))
+    hdrs.set('Content-Type', 'application/json')
+  return new Response(JSON.stringify(body), { status, headers: hdrs })
+}
+
+function urlMatchesPattern(targetUrl: string, pattern: string): boolean {
+  if (pattern === '*')
+    return true
+  const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replaceAll('*', '.*')
+  return new RegExp(`^${escaped}$`).test(targetUrl) || targetUrl.includes(pattern.replaceAll('*', ''))
+}
+
+export interface HttpFakeHandle extends Disposable {
+  preventStrayRequests: (prevent?: boolean) => HttpFakeHandle
+  allowStrayRequests: (patterns: string[]) => HttpFakeHandle
+  recorded: (predicate?: (entry: RecordedHttpExchange) => boolean) => RecordedHttpExchange[]
+  assertSent: (predicate: string | ((entry: RecordedHttpExchange) => boolean)) => HttpFakeHandle
+  assertNotSent: (predicate: string | ((entry: RecordedHttpExchange) => boolean)) => HttpFakeHandle
+  assertSentCount: (expected: number) => HttpFakeHandle
+  assertNothingSent: () => HttpFakeHandle
+  assertSentInOrder: (predicates: Array<string | ((entry: RecordedHttpExchange) => boolean)>) => HttpFakeHandle
+  restore: () => void
+}
+
+let activeHttpFakeRestore: (() => void) | null = null
+
+export function httpFake(stubs: Record<string, HttpFakeResponder> = {}): HttpFakeHandle {
+  if (activeHttpFakeRestore)
+    activeHttpFakeRestore()
+
+  const originalFetch = globalThis.fetch
+  const history: RecordedHttpExchange[] = []
+  let blockStray = false
+  let allowedStray: string[] = []
+  let restored = false
+
+  const restore = (): void => {
+    if (restored)
+      return
+    restored = true
+    globalThis.fetch = originalFetch
+    if (activeHttpFakeRestore === restore)
+      activeHttpFakeRestore = null
+  }
+
+  activeHttpFakeRestore = restore
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const req = input instanceof Request ? input : new Request(typeof input === 'string' ? input : input.toString(), init)
+    const targetUrl = req.url
+    const bodyText = req.body ? await req.clone().text().catch(() => '') : ''
+
+    for (const [pattern, responder] of Object.entries(stubs)) {
+      if (!urlMatchesPattern(targetUrl, pattern))
+        continue
+      let res: Response
+      if (responder instanceof HttpResponseSequence)
+        res = responder.next()
+      else if (typeof responder === 'function')
+        res = await responder(req)
+      else
+        res = makeFakeResponse(responder)
+
+      history.push({ request: req, url: targetUrl, method: req.method, headers: req.headers, bodyText, response: res.clone() })
+      return res
+    }
+
+    if (blockStray && !allowedStray.some(p => urlMatchesPattern(targetUrl, p)))
+      throw new Error(`Stray outbound HTTP request blocked by http.fake(): ${req.method} ${targetUrl}`)
+
+    const real = await originalFetch(input, init)
+    history.push({ request: req, url: targetUrl, method: req.method, headers: req.headers, bodyText, response: real.clone() })
+    return real
+  }) as typeof fetch
+
+  try {
+    afterEach(() => restore())
+  }
+  catch {}
+
+  const toPred = (p: string | ((entry: RecordedHttpExchange) => boolean)): ((entry: RecordedHttpExchange) => boolean) =>
+    typeof p === 'string' ? (entry => urlMatchesPattern(entry.url, p)) : p
+
+  const handle: HttpFakeHandle = {
+    preventStrayRequests: (prevent: boolean = true) => {
+      blockStray = prevent
+      return handle
+    },
+    allowStrayRequests: (patterns: string[]) => {
+      allowedStray = [...patterns]
+      return handle
+    },
+    recorded: (predicate?: (entry: RecordedHttpExchange) => boolean) =>
+      predicate ? history.filter(predicate) : [...history],
+    assertSent: (predicate) => {
+      const fn = toPred(predicate)
+      if (!history.some(fn))
+        throw new Error(`Expected matching outbound HTTP request to be sent. Recorded: [${history.map(h => `${h.method} ${h.url}`).join(', ')}]`)
+      return handle
+    },
+    assertNotSent: (predicate) => {
+      const fn = toPred(predicate)
+      if (history.some(fn))
+        throw new Error(`Expected no matching outbound HTTP request to be sent.`)
+      return handle
+    },
+    assertSentCount: (expected: number) => {
+      if (history.length !== expected)
+        throw new Error(`Expected ${expected} outbound HTTP request(s), got ${history.length}.`)
+      return handle
+    },
+    assertNothingSent: () => {
+      if (history.length > 0)
+        throw new Error(`Expected 0 outbound HTTP requests, got ${history.length}.`)
+      return handle
+    },
+    assertSentInOrder: (predicates) => {
+      let cursor = 0
+      for (let i = 0; i < predicates.length; i++) {
+        const fn = toPred(predicates[i])
+        const idx = history.findIndex((entry, pos) => pos >= cursor && fn(entry))
+        if (idx === -1)
+          throw new Error(`Expected outbound HTTP request #${i + 1} to be sent in order.`)
+        cursor = idx + 1
+      }
+      return handle
+    },
+    restore,
+    [Symbol.dispose]: restore,
+  }
+
+  return handle
+}
+
+export interface HttpHelper {
+  (target: ApiTarget): HttpTestClient
+  session: (target: ApiTarget) => HttpTestClient
+  fake: (stubs?: Record<string, HttpFakeResponder>) => HttpFakeHandle
+  json: (data: unknown, status?: number, headers?: Record<string, string>) => Response
+  text: (body: string, status?: number, headers?: Record<string, string>) => Response
+  response: (body?: unknown, status?: number, headers?: Record<string, string>) => Response
+  sequence: () => HttpResponseSequence
+}
+
+export const http: HttpHelper = Object.assign(
+  (target: ApiTarget): HttpTestClient => new HttpTestClient(target),
+  {
+    session: (target: ApiTarget): HttpTestClient => new HttpTestClient(target, { stateful: true }),
+    fake: httpFake,
+    json: (data: unknown, status: number = 200, headers: Record<string, string> = {}): Response =>
+      makeFakeResponse(data, status, { 'Content-Type': 'application/json', ...headers }),
+    text: (body: string, status: number = 200, headers: Record<string, string> = {}): Response =>
+      new Response(body, { status, headers: { 'Content-Type': 'text/plain; charset=utf-8', ...headers } }),
+    response: makeFakeResponse,
+    sequence: (): HttpResponseSequence => new HttpResponseSequence(),
+  },
+)
+
+/** Alias for `http(target)` matching README & Laravel-style docs. */
+export const api: HttpHelper = http
