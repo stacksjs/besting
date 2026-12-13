@@ -10,6 +10,8 @@ import type { AssertableJsonCallback, JsonStructure } from './assertable-json'
 import type { CookieExpectOptions, ParsedCookie } from './cookie'
 import type { StandardSchemaLike } from './test'
 import { afterEach } from 'bun:test'
+import * as fs from 'node:fs'
+import * as path from 'node:path'
 import {
   AssertableJson,
   assertJsonMatchesStructure,
@@ -19,6 +21,7 @@ import {
   resolveJsonPath,
 } from './assertable-json'
 import { CookieAssertion, CookieJar, extractSetCookies } from './cookie'
+import { createSeededRandom } from './faults'
 import { registerTestCleanup } from './process'
 
 export type FetchHandler = (request: Request) => Response | Promise<Response>
@@ -275,6 +278,20 @@ export class TestResponse {
   assertCookieMissing(name: string): this {
     if (this.cookie(name))
       throw new Error(`Expected Set-Cookie "${name}" to be missing.`)
+    return this
+  }
+
+  assertDownload(expectedFilename?: string | RegExp, options: { contentType?: string | RegExp } = {}): this {
+    const disp = this.headers.get('content-disposition') ?? ''
+    if (!disp || !/attachment/i.test(disp))
+      throw new Error(`Expected Content-Disposition attachment header on ${this.method} ${this.url}, got "${disp || 'missing'}".`)
+    if (expectedFilename !== undefined) {
+      const ok = expectedFilename instanceof RegExp ? expectedFilename.test(disp) : disp.includes(expectedFilename)
+      if (!ok)
+        throw new Error(`Expected download filename matching ${String(expectedFilename)}, got "${disp}".`)
+    }
+    if (options.contentType !== undefined)
+      this.assertHeader('content-type', options.contentType)
     return this
   }
 
@@ -715,6 +732,107 @@ export class HttpTestClient {
     }
 
     return new BurstResult(responses, method, pathname)
+  }
+
+  /** Execute a GraphQL query or mutation with typed assertion helpers. */
+  async graphql(
+    query: string,
+    variables?: Record<string, unknown>,
+    options: { pathname?: string, operationName?: string } = {},
+  ): Promise<GraphQLTestResponse> {
+    const res = await this.post(options.pathname ?? '/graphql', {
+      query,
+      ...(variables ? { variables } : {}),
+      ...(options.operationName ? { operationName: options.operationName } : {}),
+    })
+    return new GraphQLTestResponse(res)
+  }
+
+  /** Execute a JSON-RPC 2.0 call and return the buffered `TestResponse`. */
+  async rpc(method: string, params?: unknown, pathname: string = '/rpc', id: string | number = 1): Promise<TestResponse> {
+    return this.post(pathname, {
+      jsonrpc: '2.0',
+      id,
+      method,
+      ...(params !== undefined ? { params } : {}),
+    })
+  }
+
+  /** Build a multipart/form-data upload request with files and fields. */
+  multipart(): MultipartRequestBuilder {
+    return new MultipartRequestBuilder(this)
+  }
+}
+
+export class GraphQLTestResponse {
+  readonly response: TestResponse
+
+  constructor(response: TestResponse) {
+    this.response = response
+  }
+
+  data<T = any>(): T {
+    return (this.response.json<Record<string, unknown>>()?.data) as T
+  }
+
+  errors(): Array<{ message: string, [key: string]: unknown }> {
+    const errs = this.response.json<Record<string, unknown>>()?.errors
+    return Array.isArray(errs) ? errs as Array<{ message: string }> : []
+  }
+
+  assertNoErrors(): this {
+    this.response.assertOk()
+    const errs = this.errors()
+    if (errs.length > 0)
+      throw new Error(`Expected GraphQL response to have 0 errors, got:\n  ${errs.map(e => e.message).join('\n  ')}`)
+    return this
+  }
+
+  assertHasError(match?: string | RegExp): this {
+    const errs = this.errors()
+    if (errs.length === 0)
+      throw new Error('Expected GraphQL response to include at least one error, got 0.')
+    if (match !== undefined) {
+      const ok = errs.some(e => (match instanceof RegExp ? match.test(e.message) : e.message.includes(match)))
+      if (!ok)
+        throw new Error(`Expected GraphQL error matching ${String(match)}, got [${errs.map(e => e.message).join(', ')}].`)
+    }
+    return this
+  }
+
+  assertDataPath(dotPath: string, expected?: unknown): this {
+    this.response.assertJsonPath(`data.${dotPath}`, expected)
+    return this
+  }
+}
+
+export class MultipartRequestBuilder {
+  private readonly client: HttpTestClient
+  private readonly form = new FormData()
+
+  constructor(client: HttpTestClient) {
+    this.client = client
+  }
+
+  field(name: string, value: string): this {
+    this.form.append(name, value)
+    return this
+  }
+
+  attach(name: string, content: Uint8Array | string | Blob, filename: string, contentType: string = 'application/octet-stream'): this {
+    const blob = content instanceof Blob
+      ? content
+      : new Blob([typeof content === 'string' ? content : new Uint8Array(content)], { type: contentType })
+    this.form.append(name, blob, filename)
+    return this
+  }
+
+  async post(pathname: string): Promise<TestResponse> {
+    return this.client.post(pathname, this.form)
+  }
+
+  async put(pathname: string): Promise<TestResponse> {
+    return this.client.put(pathname, this.form)
   }
 }
 
@@ -1160,10 +1278,178 @@ export function httpFake(stubs: Record<string, HttpFakeResponder> = {}): HttpFak
   return handle
 }
 
+// =============================================================================
+// VCR Record & Replay HTTP Cassettes (`http.cassette`) + OpenAPI Fuzzer
+// =============================================================================
+
+export interface CassetteEntry {
+  method: string
+  url: string
+  status: number
+  headers: Record<string, string>
+  body: string
+}
+
+export interface CassetteOptions {
+  dir?: string
+  mode?: 'auto' | 'record' | 'replay' | 'update'
+  redactHeaders?: readonly string[]
+}
+
+export interface CassetteHandle extends Disposable {
+  readonly filePath: string
+  readonly mode: 'auto' | 'record' | 'replay' | 'update'
+  entries: () => CassetteEntry[]
+  save: () => void
+  restore: () => void
+}
+
+const DEFAULT_REDACTED_HEADERS = new Set(['authorization', 'cookie', 'set-cookie', 'x-api-key', 'proxy-authorization'])
+
+export function httpCassette(name: string, options: CassetteOptions = {}): CassetteHandle {
+  const dir = path.resolve(options.dir ?? '.besting/cassettes')
+  const slug = name.replace(/[^a-zA-Z0-9._-]+/g, '-')
+  const filePath = path.join(dir, `${slug}.cassette.json`)
+  const mode = options.mode ?? 'auto'
+  const redactSet = new Set([
+    ...DEFAULT_REDACTED_HEADERS,
+    ...(options.redactHeaders ?? []).map(h => h.toLowerCase()),
+  ])
+
+  const shouldLoad = (mode === 'replay' || mode === 'auto') && fs.existsSync(filePath)
+  const recorded: CassetteEntry[] = shouldLoad
+    ? JSON.parse(fs.readFileSync(filePath, 'utf8')) as CassetteEntry[]
+    : []
+  let dirty = mode === 'record' || mode === 'update' || (mode === 'auto' && !shouldLoad)
+
+  const originalFetch = globalThis.fetch
+  let restored = false
+
+  const scrubHeaders = (headers: Headers): Record<string, string> => {
+    const out: Record<string, string> = {}
+    headers.forEach((v, k) => {
+      out[k] = redactSet.has(k.toLowerCase()) ? '[REDACTED]' : v
+    })
+    return out
+  }
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const req = input instanceof Request ? input : new Request(typeof input === 'string' ? input : input.toString(), init)
+    const method = req.method.toUpperCase()
+    const url = req.url
+
+    if (mode === 'replay' || (mode === 'auto' && !dirty)) {
+      const hit = recorded.find(e => e.method === method && e.url === url)
+      if (!hit)
+        throw new Error(`HTTP cassette "${name}" has no recorded interaction for ${method} ${url} (mode=${mode}).`)
+      return new Response(hit.body, { status: hit.status, headers: hit.headers })
+    }
+
+    const res = await originalFetch(input, init)
+    const body = await res.clone().text()
+    recorded.push({
+      method,
+      url,
+      status: res.status,
+      headers: scrubHeaders(res.headers),
+      body,
+    })
+    dirty = true
+    return res
+  }) as typeof fetch
+
+  const save = (): void => {
+    if (!dirty)
+      return
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(filePath, `${JSON.stringify(recorded, null, 2)}\n`, 'utf8')
+    dirty = false
+  }
+
+  const restore = (): void => {
+    if (restored)
+      return
+    restored = true
+    save()
+    globalThis.fetch = originalFetch
+  }
+
+  registerTestCleanup(restore)
+
+  return {
+    filePath,
+    mode,
+    entries: () => [...recorded],
+    save,
+    restore,
+    [Symbol.dispose]: restore,
+  }
+}
+
+export interface OpenApiFuzzOptions {
+  runsPerOperation?: number
+  seed?: number
+}
+
+export interface OpenApiFuzzResult {
+  totalRequests: number
+  operationsTested: number
+}
+
+/**
+ * Schema-driven OpenAPI fuzzer: generates valid, boundary, and malformed
+ * requests from an OpenAPI document and fails on any unhandled HTTP 5xx.
+ */
+export async function fuzzOpenApi(
+  target: ApiTarget,
+  spec: OpenApiSpecLike,
+  options: OpenApiFuzzOptions = {},
+): Promise<OpenApiFuzzResult> {
+  const runs = options.runsPerOperation ?? 5
+  const rand = createSeededRandom(options.seed ?? 42)
+  const paths = spec.paths ?? {}
+  let totalRequests = 0
+  let operationsTested = 0
+
+  const fuzzBodies: unknown[] = [
+    {},
+    { invalid: true },
+    { id: -1, name: '', count: 999999999 },
+    { text: 'x'.repeat(2048), unicode: '🚀🔥\u0000' },
+    null,
+  ]
+
+  for (const [pathTemplate, methodsObj] of Object.entries(paths)) {
+    for (const method of Object.keys(methodsObj)) {
+      const upper = method.toUpperCase()
+      if (!['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(upper))
+        continue
+      operationsTested++
+      for (let i = 0; i < runs; i++) {
+        const concretePath = pathTemplate.replace(/\{[^}]+\}/g, () => String(Math.floor(rand() * 1000)))
+        const body = ['POST', 'PUT', 'PATCH'].includes(upper)
+          ? fuzzBodies[i % fuzzBodies.length]
+          : undefined
+        const res = await http(target).request(upper, concretePath, body)
+        totalRequests++
+        if (res.status >= 500) {
+          throw new Error(
+            `OpenAPI fuzzer triggered unhandled HTTP ${res.status} on ${upper} ${concretePath} with body ${JSON.stringify(body)}:\n${res.text().slice(0, 400)}`,
+          )
+        }
+      }
+    }
+  }
+
+  return { totalRequests, operationsTested }
+}
+
 export interface HttpHelper {
   (target: ApiTarget): HttpTestClient
   session: (target: ApiTarget) => HttpTestClient
   fake: (stubs?: Record<string, HttpFakeResponder>) => HttpFakeHandle
+  cassette: (name: string, options?: CassetteOptions) => CassetteHandle
+  fuzzOpenApi: (target: ApiTarget, spec: OpenApiSpecLike, options?: OpenApiFuzzOptions) => Promise<OpenApiFuzzResult>
   json: (data: unknown, status?: number, headers?: Record<string, string>) => Response
   text: (body: string, status?: number, headers?: Record<string, string>) => Response
   response: (body?: unknown, status?: number, headers?: Record<string, string>) => Response
@@ -1175,6 +1461,8 @@ export const http: HttpHelper = Object.assign(
   {
     session: (target: ApiTarget): HttpTestClient => new HttpTestClient(target, { stateful: true }),
     fake: httpFake,
+    cassette: httpCassette,
+    fuzzOpenApi,
     json: (data: unknown, status: number = 200, headers: Record<string, string> = {}): Response =>
       makeFakeResponse(data, status, { 'Content-Type': 'application/json', ...headers }),
     text: (body: string, status: number = 200, headers: Record<string, string> = {}): Response =>
