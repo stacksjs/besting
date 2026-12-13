@@ -13,9 +13,10 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import process from 'node:process'
 import { VirtualEvent } from 'very-happy-dom'
+import { parseByteSize } from './bench'
 import { command } from './command'
 import { installStxDomShims, shimAttributes } from './dom'
-import { sleep } from './process'
+import { registerTestCleanup, sleep } from './process'
 import { assertHtmlSnapshot, normalizeHtml } from './snapshots'
 import { createVirtualPage, type VirtualPage } from './virtual-page'
 
@@ -532,6 +533,766 @@ export interface StxHydrationResult extends AsyncDisposable {
   assertNoServerSecretsLeaked: (secrets: readonly string[]) => StxHydrationResult
 }
 
+// =============================================================================
+// Wave 2: Composable Mocks, Offline Outbox, File Router, Budgets & Native Bridge
+// =============================================================================
+
+export interface StxComposableMockOptions {
+  colorMode?: 'light' | 'dark' | 'auto'
+  mediaQueries?: Record<string, boolean>
+  network?: { online?: boolean, effectiveType?: string, downlink?: number, rtt?: number }
+  geolocation?: { latitude: number, longitude: number, accuracy?: number }
+  clipboard?: string
+  route?: { path?: string, params?: Record<string, string>, query?: Record<string, string>, hash?: string }
+  cookies?: Record<string, string>
+  idle?: boolean
+  battery?: { level?: number, charging?: boolean }
+  permissions?: Record<string, 'granted' | 'denied' | 'prompt'>
+  notificationPermission?: 'default' | 'granted' | 'denied'
+}
+
+export interface StxComposableMocks extends Disposable {
+  colorMode: () => 'light' | 'dark' | 'auto'
+  setColorMode: (mode: 'light' | 'dark' | 'auto') => StxComposableMocks
+  setMediaQuery: (query: string, matches: boolean) => StxComposableMocks
+  isOnline: () => boolean
+  setOnline: (online: boolean) => StxComposableMocks
+  setPosition: (coords: { latitude: number, longitude: number, accuracy?: number }) => StxComposableMocks
+  clipboardText: () => string
+  setClipboardText: (text: string) => StxComposableMocks
+  route: () => { path: string, params: Record<string, string>, query: Record<string, string>, hash: string }
+  navigate: (nextPath: string, opts?: { params?: Record<string, string>, query?: Record<string, string>, hash?: string }) => StxComposableMocks
+  onRouteChange: (listener: (route: { path: string, params: Record<string, string>, query: Record<string, string>, hash: string }) => void) => () => void
+  onNetworkChange: (listener: (online: boolean) => void) => () => void
+  onColorModeChange: (listener: (mode: 'light' | 'dark' | 'auto') => void) => () => void
+  triggerIntersection: (target: unknown, isIntersecting: boolean, intersectionRatio?: number) => StxComposableMocks
+  triggerResize: (target: unknown, size: { width: number, height: number }) => StxComposableMocks
+  setIdle: (idle: boolean) => StxComposableMocks
+  isIdle: () => boolean
+  setBattery: (battery: { level?: number, charging?: boolean }) => StxComposableMocks
+  battery: () => { level: number, charging: boolean }
+  setPermission: (name: string, state: 'granted' | 'denied' | 'prompt') => StxComposableMocks
+  sentNotifications: () => Array<{ title: string, options?: Record<string, unknown> }>
+  cookies: Record<string, string>
+  localStorage: Map<string, string>
+  sessionStorage: Map<string, string>
+  restore: () => void
+}
+
+export interface OutboxMutation {
+  id: string
+  type: string
+  payload: unknown
+  createdAt: number
+}
+
+export class StxOutboxHarness {
+  private onlineState = true
+  private queue: OutboxMutation[] = []
+  private flushedList: OutboxMutation[] = []
+  private seq = 1
+
+  isOnline(): boolean {
+    return this.onlineState
+  }
+
+  goOffline(): this {
+    this.onlineState = false
+    return this
+  }
+
+  goOnline(): this {
+    this.onlineState = true
+    return this
+  }
+
+  enqueue(type: string, payload: unknown): OutboxMutation {
+    const item: OutboxMutation = {
+      id: `mut_${this.seq++}`,
+      type,
+      payload,
+      createdAt: Date.now(),
+    }
+    this.queue.push(item)
+    return item
+  }
+
+  pending(): OutboxMutation[] {
+    return [...this.queue]
+  }
+
+  flushed(): OutboxMutation[] {
+    return [...this.flushedList]
+  }
+
+  async flush(handler?: (mutation: OutboxMutation) => void | Promise<void>): Promise<OutboxMutation[]> {
+    if (!this.onlineState)
+      return []
+    const processed: OutboxMutation[] = []
+    while (this.queue.length > 0) {
+      const next = this.queue[0]
+      if (handler)
+        await handler(next)
+      this.queue.shift()
+      this.flushedList.push(next)
+      processed.push(next)
+    }
+    return processed
+  }
+
+  assertQueued(expectedCount: number): this {
+    if (this.queue.length !== expectedCount)
+      throw new Error(`Expected ${expectedCount} queued offline mutation(s), got ${this.queue.length}.`)
+    return this
+  }
+
+  assertFlushed(expectedCount?: number): this {
+    if (this.queue.length > 0)
+      throw new Error(`Expected offline outbox to be fully flushed, but ${this.queue.length} mutation(s) remain queued.`)
+    if (expectedCount !== undefined && this.flushedList.length !== expectedCount)
+      throw new Error(`Expected ${expectedCount} flushed mutation(s), got ${this.flushedList.length}.`)
+    return this
+  }
+}
+
+export interface StxMatchedRoute {
+  file: string
+  params: Record<string, string>
+  query: Record<string, string>
+  layouts: string[]
+}
+
+export class StxFileRouterTester {
+  private readonly files: string[]
+  private readonly rootDir: string
+
+  constructor(options: { routesDir?: string, routes?: readonly string[] }) {
+    if (options.routes) {
+      this.rootDir = options.routesDir ?? ''
+      this.files = [...options.routes].map(f => f.replaceAll('\\', '/').replace(/^\//, ''))
+    }
+    else if (options.routesDir) {
+      this.rootDir = path.resolve(options.routesDir)
+      this.files = collectFilesRecursive(this.rootDir)
+        .filter(f => f.endsWith('.stx') || f.endsWith('.html'))
+        .map(f => path.relative(this.rootDir, f).replaceAll('\\', '/'))
+    }
+    else {
+      this.rootDir = ''
+      this.files = []
+    }
+  }
+
+  private getLayoutsFor(relFile: string): string[] {
+    const parts = relFile.split('/')
+    parts.pop()
+    const layouts: string[] = []
+    let prefix = ''
+    const checkRoot = this.files.find(f => f === '_layout.stx' || f === 'layout.stx')
+    if (checkRoot)
+      layouts.push(checkRoot)
+    for (const seg of parts) {
+      prefix = prefix ? `${prefix}/${seg}` : seg
+      const found = this.files.find(f => f === `${prefix}/_layout.stx` || f === `${prefix}/layout.stx`)
+      if (found)
+        layouts.push(found)
+    }
+    return layouts
+  }
+
+  match(urlPath: string): StxMatchedRoute | null {
+    const parsed = new URL(urlPath, 'http://localhost')
+    const query: Record<string, string> = {}
+    parsed.searchParams.forEach((v, k) => { query[k] = v })
+    const cleanPath = parsed.pathname.replace(/\/+$/, '') || '/'
+    const urlSegments = cleanPath === '/' ? [] : cleanPath.slice(1).split('/')
+
+    const pageFiles = this.files.filter((f) => {
+      const base = path.posix.basename(f)
+      return base !== '_layout.stx' && base !== 'layout.stx' && !base.startsWith('_')
+    })
+
+    // Sort: static first, dynamic [param] second, catch-all [...slug] last
+    const scored = pageFiles.map((file) => {
+      const noExt = file.replace(/\.(?:stx|html)$/, '')
+      const rawSegs = noExt.split('/')
+      if (rawSegs[rawSegs.length - 1] === 'index')
+        rawSegs.pop()
+      let score = 0
+      for (const s of rawSegs) {
+        if (s.startsWith('[...'))
+          score += 1
+        else if (s.startsWith('['))
+          score += 10
+        else
+          score += 100
+      }
+      return { file, segs: rawSegs, score }
+    }).sort((a, b) => b.score - a.score)
+
+    for (const candidate of scored) {
+      const params: Record<string, string> = {}
+      let matched = true
+      let i = 0
+      for (; i < candidate.segs.length; i++) {
+        const seg = candidate.segs[i]
+        const catchAll = /^\[\[\.\.\.(\w+)\]\]$/.exec(seg) ?? /^\[\.\.\.(\w+)\]$/.exec(seg)
+        if (catchAll) {
+          const isOptional = seg.startsWith('[[')
+          const rest = urlSegments.slice(i)
+          if (!isOptional && rest.length === 0) {
+            matched = false
+            break
+          }
+          params[catchAll[1]] = rest.join('/')
+          i = urlSegments.length
+          break
+        }
+        const dyn = /^\[(\w+)\]$/.exec(seg)
+        if (dyn) {
+          if (i >= urlSegments.length) {
+            matched = false
+            break
+          }
+          params[dyn[1]] = decodeURIComponent(urlSegments[i])
+          continue
+        }
+        if (urlSegments[i] !== seg) {
+          matched = false
+          break
+        }
+      }
+      if (matched && i === urlSegments.length) {
+        return {
+          file: candidate.file,
+          params,
+          query,
+          layouts: this.getLayoutsFor(candidate.file),
+        }
+      }
+    }
+    return null
+  }
+
+  assertMatches(urlPath: string, expected?: { file?: string, params?: Record<string, string>, layoutCount?: number }): StxMatchedRoute {
+    const matched = this.match(urlPath)
+    if (!matched)
+      throw new Error(`Expected STX router to match "${urlPath}", but no route matched (files: ${this.files.join(', ')}).`)
+    if (expected?.file && matched.file !== expected.file)
+      throw new Error(`Expected route "${urlPath}" to resolve to "${expected.file}", got "${matched.file}".`)
+    if (expected?.params) {
+      for (const [k, v] of Object.entries(expected.params)) {
+        if (matched.params[k] !== v)
+          throw new Error(`Expected route param "${k}"="${v}" for "${urlPath}", got "${matched.params[k]}".`)
+      }
+    }
+    if (expected?.layoutCount !== undefined && matched.layouts.length !== expected.layoutCount)
+      throw new Error(`Expected ${expected.layoutCount} layout(s) for "${urlPath}", got ${matched.layouts.length}.`)
+    return matched
+  }
+
+  assertNotFound(urlPath: string): this {
+    const matched = this.match(urlPath)
+    if (matched)
+      throw new Error(`Expected route "${urlPath}" not to match, but matched "${matched.file}".`)
+    return this
+  }
+
+  async assertAsyncUnmountSafe(
+    loader: (signal: AbortSignal) => Promise<void>,
+  ): Promise<this> {
+    const controller = new AbortController()
+    const pending = loader(controller.signal)
+    controller.abort()
+    try {
+      await pending
+    }
+    catch (err) {
+      if (!(err instanceof Error && err.name === 'AbortError'))
+        throw new Error(`Route async unmount threw non-AbortError: ${String(err)}`)
+    }
+    return this
+  }
+}
+
+export interface StxBundleBudgetOptions {
+  maxJsBytes?: number | string
+  maxCssBytes?: number | string
+  maxTotalBytes?: number | string
+}
+
+export interface StxBundleBudgetReport {
+  jsBytes: number
+  cssBytes: number
+  totalBytes: number
+  files: Array<{ path: string, bytes: number, kind: 'js' | 'css' | 'other' }>
+}
+
+export interface NativeBridgeMessage {
+  jsonrpc: '2.0'
+  id?: number | string
+  method: 'createNode' | 'updateProps' | 'removeNode' | 'appendChild' | 'dispatchEvent' | string
+  params: Record<string, unknown>
+}
+
+export interface NativeBridgeNode {
+  id: string
+  type: string
+  props: Record<string, unknown>
+  children: string[]
+}
+
+export class StxNativeBridgeTester {
+  private readonly log: NativeBridgeMessage[] = []
+  private readonly nodes = new Map<string, NativeBridgeNode>()
+  private readonly handlers = new Map<string, Array<(payload: unknown) => void>>()
+  private nextId = 1
+
+  send(method: NativeBridgeMessage['method'], params: Record<string, unknown>): NativeBridgeMessage {
+    const msg: NativeBridgeMessage = {
+      jsonrpc: '2.0',
+      id: this.nextId++,
+      method,
+      params,
+    }
+    this.log.push(msg)
+
+    if (method === 'createNode') {
+      const id = String(params.id ?? '')
+      const type = String(params.type ?? '')
+      if (!id || !type)
+        throw new Error(`Invalid createNode bridge payload: requires "id" and "type".`)
+      this.nodes.set(id, {
+        id,
+        type,
+        props: { ...((params.props as Record<string, unknown>) ?? {}) },
+        children: [],
+      })
+    }
+    else if (method === 'updateProps') {
+      const id = String(params.id ?? '')
+      const node = this.nodes.get(id)
+      if (!node)
+        throw new Error(`updateProps targeted unknown native node "${id}".`)
+      Object.assign(node.props, (params.props as Record<string, unknown>) ?? {})
+    }
+    else if (method === 'appendChild') {
+      const parentId = String(params.parentId ?? '')
+      const childId = String(params.childId ?? '')
+      const parent = this.nodes.get(parentId)
+      if (!parent)
+        throw new Error(`appendChild targeted unknown parent "${parentId}".`)
+      if (!this.nodes.has(childId))
+        throw new Error(`appendChild referenced unknown child "${childId}".`)
+      parent.children.push(childId)
+    }
+    else if (method === 'removeNode') {
+      const id = String(params.id ?? '')
+      this.nodes.delete(id)
+      for (const n of this.nodes.values())
+        n.children = n.children.filter(c => c !== id)
+    }
+
+    return msg
+  }
+
+  onEvent(nodeId: string, eventName: string, handler: (payload: unknown) => void): this {
+    const key = `${nodeId}:${eventName}`
+    if (!this.handlers.has(key))
+      this.handlers.set(key, [])
+    this.handlers.get(key)!.push(handler)
+    return this
+  }
+
+  dispatchNativeEvent(nodeId: string, eventName: string, payload: unknown = {}): this {
+    this.send('dispatchEvent', { nodeId, event: eventName, payload })
+    const key = `${nodeId}:${eventName}`
+    for (const h of this.handlers.get(key) ?? [])
+      h(payload)
+    return this
+  }
+
+  messages(): NativeBridgeMessage[] {
+    return [...this.log]
+  }
+
+  node(id: string): NativeBridgeNode | undefined {
+    return this.nodes.get(id)
+  }
+
+  tree(): NativeBridgeNode[] {
+    return Array.from(this.nodes.values())
+  }
+
+  assertProtocolValid(): this {
+    const allowedMethods = new Set(['createNode', 'updateProps', 'removeNode', 'appendChild', 'dispatchEvent'])
+    for (const msg of this.log) {
+      if (msg.jsonrpc !== '2.0')
+        throw new Error(`Invalid JSON-RPC version "${String(msg.jsonrpc)}".`)
+      if (!allowedMethods.has(msg.method))
+        throw new Error(`Unknown STX native bridge method "${msg.method}".`)
+      if (!msg.params || typeof msg.params !== 'object')
+        throw new Error(`Bridge message "${msg.method}" missing params object.`)
+    }
+    return this
+  }
+
+  assertMessageCount(expected: number): this {
+    if (this.log.length !== expected)
+      throw new Error(`Expected ${expected} native bridge message(s), got ${this.log.length}.`)
+    return this
+  }
+
+  assertNodeProps(id: string, expected: Record<string, unknown>): this {
+    const node = this.nodes.get(id)
+    if (!node)
+      throw new Error(`Expected native bridge node "${id}" to exist.`)
+    for (const [k, v] of Object.entries(expected)) {
+      if (JSON.stringify(node.props[k]) !== JSON.stringify(v))
+        throw new Error(`Expected native node "${id}" prop "${k}"=${JSON.stringify(v)}, got ${JSON.stringify(node.props[k])}.`)
+    }
+    return this
+  }
+}
+
+function collectFilesRecursive(dir: string, out: string[] = []): string[] {
+  if (!fs.existsSync(dir))
+    return out
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name)
+    if (entry.isDirectory()) {
+      if (entry.name === 'node_modules' || entry.name === '.git')
+        continue
+      collectFilesRecursive(full, out)
+    }
+    else {
+      out.push(full)
+    }
+  }
+  return out
+}
+
+function createComposableMocks(options: StxComposableMockOptions = {}): StxComposableMocks {
+  let colorModeState: 'light' | 'dark' | 'auto' = options.colorMode ?? 'light'
+  let onlineState = options.network?.online ?? true
+  let geoCoords = {
+    latitude: options.geolocation?.latitude ?? 37.7749,
+    longitude: options.geolocation?.longitude ?? -122.4194,
+    accuracy: options.geolocation?.accuracy ?? 10,
+  }
+  let clipText = options.clipboard ?? ''
+  let routeState = {
+    path: options.route?.path ?? '/',
+    params: { ...(options.route?.params ?? {}) },
+    query: { ...(options.route?.query ?? {}) },
+    hash: options.route?.hash ?? '',
+  }
+  let idleState = options.idle ?? false
+  let batteryState = {
+    level: options.battery?.level ?? 1,
+    charging: options.battery?.charging ?? true,
+  }
+  const permissionsMap = new Map<string, 'granted' | 'denied' | 'prompt'>(
+    Object.entries(options.permissions ?? {}),
+  )
+  const mediaMap = new Map<string, boolean>(Object.entries(options.mediaQueries ?? {}))
+  const mediaListeners = new Map<string, Set<(e: { matches: boolean, media: string }) => void>>()
+  const routeListeners = new Set<(r: typeof routeState) => void>()
+  const networkListeners = new Set<(online: boolean) => void>()
+  const colorListeners = new Set<(mode: 'light' | 'dark' | 'auto') => void>()
+  const ioObservers: Array<{ cb: (entries: any[]) => void, targets: Set<unknown> }> = []
+  const roObservers: Array<{ cb: (entries: any[]) => void, targets: Set<unknown> }> = []
+  const notifications: Array<{ title: string, options?: Record<string, unknown> }> = []
+  const bcChannels = new Map<string, Set<{ onmessage: ((_ev: { data: unknown }) => void) | null }>>()
+  const localStorageMap = new Map<string, string>()
+  const sessionStorageMap = new Map<string, string>()
+  const cookieJar: Record<string, string> = { ...(options.cookies ?? {}) }
+
+  const g = globalThis as any
+  const saved: Array<[string, PropertyDescriptor | undefined]> = []
+  const patchGlobal = (name: string, value: unknown): void => {
+    saved.push([name, Object.getOwnPropertyDescriptor(g, name)])
+    Object.defineProperty(g, name, { value, configurable: true, writable: true })
+  }
+
+  const getMediaMatches = (query: string): boolean => {
+    if (mediaMap.has(query))
+      return mediaMap.get(query)!
+    if (query.includes('prefers-color-scheme: dark'))
+      return colorModeState === 'dark'
+    if (query.includes('prefers-color-scheme: light'))
+      return colorModeState === 'light'
+    return false
+  }
+
+  patchGlobal('matchMedia', (query: string) => ({
+    media: query,
+    get matches() { return getMediaMatches(query) },
+    addEventListener: (_type: string, cb: (e: { matches: boolean, media: string }) => void) => {
+      if (!mediaListeners.has(query))
+        mediaListeners.set(query, new Set())
+      mediaListeners.get(query)!.add(cb)
+    },
+    removeEventListener: (_type: string, cb: (e: { matches: boolean, media: string }) => void) => {
+      mediaListeners.get(query)?.delete(cb)
+    },
+  }))
+
+  patchGlobal('IntersectionObserver', class MockIntersectionObserver {
+    private readonly record: { cb: (entries: any[]) => void, targets: Set<unknown> }
+    constructor(cb: (entries: any[]) => void) {
+      this.record = { cb, targets: new Set() }
+      ioObservers.push(this.record)
+    }
+
+    observe(target: unknown): void { this.record.targets.add(target) }
+    unobserve(target: unknown): void { this.record.targets.delete(target) }
+    disconnect(): void { this.record.targets.clear() }
+  })
+
+  patchGlobal('ResizeObserver', class MockResizeObserver {
+    private readonly record: { cb: (entries: any[]) => void, targets: Set<unknown> }
+    constructor(cb: (entries: any[]) => void) {
+      this.record = { cb, targets: new Set() }
+      roObservers.push(this.record)
+    }
+
+    observe(target: unknown): void { this.record.targets.add(target) }
+    unobserve(target: unknown): void { this.record.targets.delete(target) }
+    disconnect(): void { this.record.targets.clear() }
+  })
+
+  patchGlobal('Notification', class MockNotification {
+    static permission: string = options.notificationPermission ?? 'granted'
+    static async requestPermission(): Promise<string> { return MockNotification.permission }
+    constructor(title: string, opts?: Record<string, unknown>) {
+      notifications.push({ title, options: opts })
+    }
+  })
+
+  patchGlobal('BroadcastChannel', class MockBroadcastChannel {
+    readonly name: string
+    onmessage: ((_ev: { data: unknown }) => void) | null = null
+    constructor(name: string) {
+      this.name = name
+      if (!bcChannels.has(name))
+        bcChannels.set(name, new Set())
+      bcChannels.get(name)!.add(this)
+    }
+
+    postMessage(data: unknown): void {
+      for (const peer of bcChannels.get(this.name) ?? []) {
+        if (peer !== this && peer.onmessage)
+          peer.onmessage({ data })
+      }
+    }
+
+    close(): void {
+      bcChannels.get(this.name)?.delete(this)
+    }
+  })
+
+  const mockNavigator = {
+    get onLine() { return onlineState },
+    connection: {
+      effectiveType: options.network?.effectiveType ?? '4g',
+      downlink: options.network?.downlink ?? 10,
+      rtt: options.network?.rtt ?? 50,
+    },
+    clipboard: {
+      readText: async () => clipText,
+      writeText: async (text: string) => { clipText = text },
+    },
+    geolocation: {
+      getCurrentPosition: (ok: (pos: { coords: typeof geoCoords, timestamp: number }) => void) => {
+        ok({ coords: { ...geoCoords }, timestamp: Date.now() })
+      },
+    },
+    permissions: {
+      query: async ({ name }: { name: string }) => ({ state: permissionsMap.get(name) ?? 'granted' }),
+    },
+    getBattery: async () => ({ ...batteryState }),
+  }
+  patchGlobal('navigator', mockNavigator)
+
+  let restored = false
+  const restore = (): void => {
+    if (restored)
+      return
+    restored = true
+    for (let i = saved.length - 1; i >= 0; i--) {
+      const [name, desc] = saved[i]
+      if (desc)
+        Object.defineProperty(g, name, desc)
+      else
+        delete g[name]
+    }
+  }
+  registerTestCleanup(restore)
+
+  const apiObj: StxComposableMocks = {
+    colorMode: () => colorModeState,
+    setColorMode: (mode) => {
+      colorModeState = mode
+      for (const cb of colorListeners)
+        cb(mode)
+      for (const [q, set] of mediaListeners) {
+        if (q.includes('prefers-color-scheme')) {
+          const matches = getMediaMatches(q)
+          for (const cb of set)
+            cb({ matches, media: q })
+        }
+      }
+      return apiObj
+    },
+    setMediaQuery: (query, matches) => {
+      mediaMap.set(query, matches)
+      for (const cb of mediaListeners.get(query) ?? [])
+        cb({ matches, media: query })
+      return apiObj
+    },
+    isOnline: () => onlineState,
+    setOnline: (online) => {
+      onlineState = online
+      for (const cb of networkListeners)
+        cb(online)
+      return apiObj
+    },
+    setPosition: (coords) => {
+      geoCoords = { latitude: coords.latitude, longitude: coords.longitude, accuracy: coords.accuracy ?? geoCoords.accuracy }
+      return apiObj
+    },
+    clipboardText: () => clipText,
+    setClipboardText: (text) => {
+      clipText = text
+      return apiObj
+    },
+    route: () => ({ ...routeState, params: { ...routeState.params }, query: { ...routeState.query } }),
+    navigate: (nextPath, opts = {}) => {
+      routeState = {
+        path: nextPath,
+        params: { ...(opts.params ?? {}) },
+        query: { ...(opts.query ?? {}) },
+        hash: opts.hash ?? '',
+      }
+      for (const cb of routeListeners)
+        cb(apiObj.route())
+      return apiObj
+    },
+    onRouteChange: (listener) => {
+      routeListeners.add(listener)
+      return () => { routeListeners.delete(listener) }
+    },
+    onNetworkChange: (listener) => {
+      networkListeners.add(listener)
+      return () => { networkListeners.delete(listener) }
+    },
+    onColorModeChange: (listener) => {
+      colorListeners.add(listener)
+      return () => { colorListeners.delete(listener) }
+    },
+    triggerIntersection: (target, isIntersecting, intersectionRatio = isIntersecting ? 1 : 0) => {
+      for (const obs of ioObservers) {
+        if (obs.targets.size === 0 || obs.targets.has(target))
+          obs.cb([{ target, isIntersecting, intersectionRatio }])
+      }
+      return apiObj
+    },
+    triggerResize: (target, size) => {
+      for (const obs of roObservers) {
+        if (obs.targets.size === 0 || obs.targets.has(target))
+          obs.cb([{ target, contentRect: { width: size.width, height: size.height, x: 0, y: 0, top: 0, left: 0, right: size.width, bottom: size.height } }])
+      }
+      return apiObj
+    },
+    setIdle: (idle) => {
+      idleState = idle
+      return apiObj
+    },
+    isIdle: () => idleState,
+    setBattery: (battery) => {
+      batteryState = { level: battery.level ?? batteryState.level, charging: battery.charging ?? batteryState.charging }
+      return apiObj
+    },
+    battery: () => ({ ...batteryState }),
+    setPermission: (name, state) => {
+      permissionsMap.set(name, state)
+      return apiObj
+    },
+    sentNotifications: () => [...notifications],
+    cookies: cookieJar,
+    localStorage: localStorageMap,
+    sessionStorage: sessionStorageMap,
+    restore,
+    [Symbol.dispose]: restore,
+  }
+
+  return apiObj
+}
+
+const DEFAULT_SERVER_ONLY_IMPORTS: readonly string[] = [
+  'bun:sqlite',
+  'bun:ffi',
+  'bun:test',
+  'node:fs',
+  'node:fs/promises',
+  'node:child_process',
+  'node:net',
+  'node:tls',
+  'node:dgram',
+  'node:worker_threads',
+]
+
+const CROSSWIND_KNOWN_SINGLETONS = new Set([
+  'flex', 'inline-flex', 'grid', 'inline-grid', 'block', 'inline-block', 'inline', 'hidden', 'contents', 'table',
+  'relative', 'absolute', 'fixed', 'sticky', 'static', 'visible', 'invisible', 'collapse',
+  'container', 'prose', 'sr-only', 'not-sr-only', 'truncate', 'underline', 'overline', 'line-through', 'no-underline',
+  'italic', 'not-italic', 'uppercase', 'lowercase', 'capitalize', 'normal-case',
+  'antialiased', 'subpixel-antialiased', 'isolate', 'isolation-auto',
+  'rounded', 'border', 'shadow', 'ring', 'outline', 'transition', 'transform', 'filter', 'backdrop-filter',
+  'grow', 'shrink', 'group', 'peer', 'resize', 'appearance-none', 'select-none', 'select-text', 'select-all',
+  'pointer-events-none', 'pointer-events-auto', 'whitespace-nowrap', 'whitespace-pre', 'whitespace-pre-wrap',
+  'break-words', 'break-all', 'break-normal',
+])
+
+const CROSSWIND_KNOWN_PREFIXES = new Set([
+  'p', 'px', 'py', 'pt', 'pr', 'pb', 'pl', 'ps', 'pe',
+  'm', 'mx', 'my', 'mt', 'mr', 'mb', 'ml', 'ms', 'me',
+  'w', 'h', 'size', 'min', 'max', 'gap', 'space', 'inset', 'top', 'right', 'bottom', 'left', 'start', 'end', 'z',
+  'flex', 'grid', 'col', 'row', 'order', 'basis', 'grow', 'shrink', 'items', 'justify', 'content', 'self', 'place', 'auto',
+  'bg', 'text', 'font', 'leading', 'tracking', 'decoration', 'underline', 'indent', 'align', 'whitespace', 'break', 'line',
+  'border', 'divide', 'outline', 'ring', 'rounded', 'shadow', 'opacity', 'mix', 'bg-blend',
+  'overflow', 'overscroll', 'object', 'aspect', 'columns', 'box', 'float', 'clear',
+  'transition', 'duration', 'ease', 'delay', 'animate', 'scale', 'rotate', 'translate', 'skew', 'origin',
+  'cursor', 'select', 'scroll', 'snap', 'touch', 'will', 'accent', 'caret', 'fill', 'stroke',
+  'blur', 'brightness', 'contrast', 'drop', 'grayscale', 'hue', 'invert', 'saturate', 'sepia', 'backdrop',
+  'from', 'via', 'to', 'list', 'table', 'caption', 'aria', 'data', 'sr',
+])
+
+function isValidCrosswindToken(token: string, allowCustom?: readonly RegExp[]): boolean {
+  if (!token)
+    return true
+  if (allowCustom?.some(re => re.test(token)))
+    return true
+  // Strip stacked variants like `dark:hover:md:`
+  const parts = token.split(':')
+  let utility = parts[parts.length - 1]
+  if (!utility)
+    return false
+  if (utility.startsWith('!') || utility.startsWith('-'))
+    utility = utility.slice(1)
+  if (!utility || utility.includes('--'))
+    return false
+  if (CROSSWIND_KNOWN_SINGLETONS.has(utility))
+    return true
+  // Arbitrary value like `bg-[#fff]` or `w-[calc(100%-2rem)]`
+  const dashIdx = utility.indexOf('-')
+  if (dashIdx <= 0)
+    return false
+  const prefix = utility.slice(0, dashIdx)
+  return CROSSWIND_KNOWN_PREFIXES.has(prefix)
+}
+
 export interface StxTestingDriver {
   installDomShims: typeof installStxDomShims
   shimAttributes: typeof shimAttributes
@@ -547,6 +1308,13 @@ export interface StxTestingDriver {
   compileScreen: (screenPath: string, options?: StxCompileOptions) => Promise<CompiledStxScreen>
   assertCompilesFor: (platforms: Array<'macos' | 'ios' | 'android'>, screenPath: string, options?: Omit<StxCompileOptions, 'platform'>) => Promise<Record<string, CompiledStxScreen>>
   testStories: (stories: readonly StxStoryDefinition[], options?: { snapshotDir?: string }) => Promise<Array<{ name: string, html: string }>>
+  mockComposables: (options?: StxComposableMockOptions) => StxComposableMocks
+  testOutbox: () => StxOutboxHarness
+  router: (options: { routesDir?: string, routes?: readonly string[] }) => StxFileRouterTester
+  assertBundleBudget: (dir: string, budget: StxBundleBudgetOptions) => StxBundleBudgetReport
+  assertNoServerImportsInClient: (dirOrFiles: string | readonly string[], options?: { forbiddenImports?: readonly string[] }) => void
+  assertCrosswindClassesValid: (htmlOrClasses: string, options?: { allowCustom?: readonly RegExp[] }) => void
+  nativeBridge: () => StxNativeBridgeTester
 }
 
 export const stx: StxTestingDriver = {
@@ -734,5 +1502,126 @@ export const stx: StxTestingDriver = {
       results.push({ name: story.name, html: view.html() })
     }
     return results
+  },
+
+  mockComposables(options: StxComposableMockOptions = {}): StxComposableMocks {
+    return createComposableMocks(options)
+  },
+
+  testOutbox(): StxOutboxHarness {
+    return new StxOutboxHarness()
+  },
+
+  router(options: { routesDir?: string, routes?: readonly string[] }): StxFileRouterTester {
+    return new StxFileRouterTester(options)
+  },
+
+  assertBundleBudget(dir: string, budget: StxBundleBudgetOptions): StxBundleBudgetReport {
+    const absDir = path.resolve(dir)
+    if (!fs.existsSync(absDir))
+      throw new Error(`STX bundle directory not found: ${absDir}`)
+    const files = collectFilesRecursive(absDir).map((full) => {
+      const bytes = fs.statSync(full).size
+      const ext = path.extname(full).toLowerCase()
+      const kind: 'js' | 'css' | 'other' = (ext === '.js' || ext === '.mjs' || ext === '.cjs')
+        ? 'js'
+        : ext === '.css'
+          ? 'css'
+          : 'other'
+      return { path: path.relative(absDir, full), bytes, kind }
+    })
+    const jsBytes = files.filter(f => f.kind === 'js').reduce((s, f) => s + f.bytes, 0)
+    const cssBytes = files.filter(f => f.kind === 'css').reduce((s, f) => s + f.bytes, 0)
+    const totalBytes = files.reduce((s, f) => s + f.bytes, 0)
+
+    const failures: string[] = []
+    if (budget.maxJsBytes !== undefined) {
+      const limit = parseByteSize(budget.maxJsBytes)
+      if (jsBytes > limit)
+        failures.push(`JS bundle size ${jsBytes}B exceeds budget ${limit}B`)
+    }
+    if (budget.maxCssBytes !== undefined) {
+      const limit = parseByteSize(budget.maxCssBytes)
+      if (cssBytes > limit)
+        failures.push(`CSS bundle size ${cssBytes}B exceeds budget ${limit}B`)
+    }
+    if (budget.maxTotalBytes !== undefined) {
+      const limit = parseByteSize(budget.maxTotalBytes)
+      if (totalBytes > limit)
+        failures.push(`Total bundle size ${totalBytes}B exceeds budget ${limit}B`)
+    }
+    if (failures.length > 0) {
+      const top = [...files].sort((a, b) => b.bytes - a.bytes).slice(0, 5)
+        .map(f => `  ${f.path}: ${f.bytes}B`)
+        .join('\n')
+      throw new Error(`STX bundle budget exceeded:\n  - ${failures.join('\n  - ')}\nLargest files:\n${top}`)
+    }
+    return { jsBytes, cssBytes, totalBytes, files }
+  },
+
+  assertNoServerImportsInClient(
+    dirOrFiles: string | readonly string[],
+    options: { forbiddenImports?: readonly string[] } = {},
+  ): void {
+    const forbidden = options.forbiddenImports ?? DEFAULT_SERVER_ONLY_IMPORTS
+    const targets: string[] = []
+    const inputs = typeof dirOrFiles === 'string' ? [dirOrFiles] : dirOrFiles
+    for (const item of inputs) {
+      const abs = path.resolve(item)
+      if (!fs.existsSync(abs))
+        continue
+      if (fs.statSync(abs).isDirectory())
+        targets.push(...collectFilesRecursive(abs).filter(f => /\.(?:stx|ts|tsx|js|jsx)$/.test(f)))
+      else
+        targets.push(abs)
+    }
+
+    const violations: string[] = []
+    for (const file of targets) {
+      const raw = fs.readFileSync(file, 'utf8')
+      let clientCode = raw
+      if (file.endsWith('.stx')) {
+        // Strip `<script server>` blocks; inspect only client `<script>` blocks
+        const stripped = raw.replace(/<script\s+server\b[^>]*>[\s\S]*?<\/script>/gi, '')
+        const scriptMatches = Array.from(stripped.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi))
+        clientCode = scriptMatches.map(m => m[1]).join('\n')
+      }
+      for (const mod of forbidden) {
+        const escaped = mod.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+        const re = new RegExp(`(?:from\\s+['"]${escaped}['"]|require\\(\\s*['"]${escaped}['"]\\s*\\)|import\\(\\s*['"]${escaped}['"]\\s*\\))`)
+        if (re.test(clientCode))
+          violations.push(`${file}: forbidden server import "${mod}" inside client code`)
+      }
+    }
+
+    if (violations.length > 0)
+      throw new Error(`Server-only imports leaked into client bundle:\n  - ${violations.join('\n  - ')}`)
+  },
+
+  assertCrosswindClassesValid(htmlOrClasses: string, options: { allowCustom?: readonly RegExp[] } = {}): void {
+    const classValues: string[] = []
+    if (htmlOrClasses.includes('<')) {
+      const attrRe = /\bclass\s*=\s*["']([^"']+)["']/gi
+      let m: RegExpExecArray | null
+      while ((m = attrRe.exec(htmlOrClasses)) !== null)
+        classValues.push(m[1])
+    }
+    else {
+      classValues.push(htmlOrClasses)
+    }
+
+    const invalid: string[] = []
+    for (const raw of classValues) {
+      for (const token of raw.trim().split(/\s+/).filter(Boolean)) {
+        if (!isValidCrosswindToken(token, options.allowCustom))
+          invalid.push(token)
+      }
+    }
+    if (invalid.length > 0)
+      throw new Error(`Invalid or unrecognized Crosswind CSS class(es): ${invalid.join(', ')}`)
+  },
+
+  nativeBridge(): StxNativeBridgeTester {
+    return new StxNativeBridgeTester()
   },
 }
