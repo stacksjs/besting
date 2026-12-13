@@ -24,6 +24,110 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/src/index.js"
     },
+    "./a11y": {
+      "types": "./dist/a11y.d.ts",
+      "import": "./dist/src/a11y.js"
+    },
+    "./api": {
+      "types": "./dist/api.d.ts",
+      "import": "./dist/src/api.js"
+    },
+    "./http": {
+      "types": "./dist/api.d.ts",
+      "import": "./dist/src/api.js"
+    },
+    "./arch": {
+      "types": "./dist/arch.d.ts",
+      "import": "./dist/src/arch.js"
+    },
+    "./auth": {
+      "types": "./dist/auth.d.ts",
+      "import": "./dist/src/auth.js"
+    },
+    "./bench": {
+      "types": "./dist/bench.d.ts",
+      "import": "./dist/src/bench.js"
+    },
+    "./browser": {
+      "types": "./dist/browser.d.ts",
+      "import": "./dist/src/browser.js"
+    },
+    "./cache": {
+      "types": "./dist/cache.d.ts",
+      "import": "./dist/src/cache.js"
+    },
+    "./command": {
+      "types": "./dist/command.d.ts",
+      "import": "./dist/src/command.js"
+    },
+    "./config": {
+      "types": "./dist/config.d.ts",
+      "import": "./dist/src/config.js"
+    },
+    "./cookie": {
+      "types": "./dist/cookie.d.ts",
+      "import": "./dist/src/cookie.js"
+    },
+    "./craft": {
+      "types": "./dist/craft.d.ts",
+      "import": "./dist/src/craft.js"
+    },
+    "./db": {
+      "types": "./dist/database.d.ts",
+      "import": "./dist/src/database.js"
+    },
+    "./database": {
+      "types": "./dist/database.d.ts",
+      "import": "./dist/src/database.js"
+    },
+    "./dom": {
+      "types": "./dist/dom.d.ts",
+      "import": "./dist/src/dom.js"
+    },
+    "./event": {
+      "types": "./dist/event.d.ts",
+      "import": "./dist/src/event.js"
+    },
+    "./fakes": {
+      "types": "./dist/fakes.d.ts",
+      "import": "./dist/src/fakes.js"
+    },
+    "./faults": {
+      "types": "./dist/faults.d.ts",
+      "import": "./dist/src/faults.js"
+    },
+    "./isolated": {
+      "types": "./dist/isolated.d.ts",
+      "import": "./dist/src/isolated.js"
+    },
+    "./prop": {
+      "types": "./dist/prop.d.ts",
+      "import": "./dist/src/prop.js"
+    },
+    "./snapshots": {
+      "types": "./dist/snapshots.d.ts",
+      "import": "./dist/src/snapshots.js"
+    },
+    "./stacks": {
+      "types": "./dist/stacks.d.ts",
+      "import": "./dist/src/stacks.js"
+    },
+    "./stress": {
+      "types": "./dist/stress.d.ts",
+      "import": "./dist/src/stress.js"
+    },
+    "./stx": {
+      "types": "./dist/stx.d.ts",
+      "import": "./dist/src/stx.js"
+    },
+    "./time": {
+      "types": "./dist/time.d.ts",
+      "import": "./dist/src/time.js"
+    },
+    "./url": {
+      "types": "./dist/url.d.ts",
+      "import": "./dist/src/url.js"
+    },
     "./*": {
       "import": "./dist/*"
     }

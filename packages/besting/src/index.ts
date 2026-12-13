@@ -18,6 +18,7 @@ export * from './faults'
 export * from './isolated'
 export * from './process'
 export * from './prop'
+export * from './runner'
 export * from './snapshots'
 export {
   cronMatchesDate,
