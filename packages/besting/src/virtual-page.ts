@@ -52,7 +52,7 @@ export class VirtualPage implements AsyncDisposable {
   }
 
   /** Load raw HTML directly into the virtual document without an HTTP fetch. */
-  async setContent(html: string, options: { url?: string } = {}): Promise<this> {
+  async setContent(html: string, options: { url?: string, runScripts?: boolean } = {}): Promise<this> {
     if (options.url) {
       const urlObj = new URL(options.url)
       this.document.location = {
@@ -75,7 +75,25 @@ export class VirtualPage implements AsyncDisposable {
     if (titleEl)
       this.document.title = (titleEl as any).textContent ?? ''
     shimAttributes(this.document.documentElement)
+    if (options.runScripts)
+      await this.executeInlineScripts()
     return this
+  }
+
+  private async executeInlineScripts(): Promise<void> {
+    const scripts = this.document.querySelectorAll('script')
+    for (const script of scripts) {
+      if (script.getAttribute('src'))
+        continue
+      const code = String((script as any).textContent ?? '').trim()
+      if (!code)
+        continue
+      await this.evaluate((src: string) => {
+        // eslint-disable-next-line no-new-func
+        const runner = new Function('document', 'window', 'console', src)
+        runner(document, window, console)
+      }, code)
+    }
   }
 
   async goto(url: string): Promise<void> {
@@ -161,17 +179,19 @@ export class VirtualPage implements AsyncDisposable {
       },
       fill: async (text: string) => {
         const el = resolveSingle()
+        const anyEl = el as any
         el.setAttribute('value', text)
-        ;(el as any).value = text
+        anyEl.value = text
         el.dispatchEvent(new VirtualEvent('input', { bubbles: true }))
         el.dispatchEvent(new VirtualEvent('change', { bubbles: true }))
       },
       type: async (text: string) => {
         const el = resolveSingle()
-        const cur = (el as any).value ?? el.getAttribute('value') ?? ''
+        const anyEl = el as any
+        const cur = anyEl.value ?? el.getAttribute('value') ?? ''
         const next = `${cur}${text}`
         el.setAttribute('value', next)
-        ;(el as any).value = next
+        anyEl.value = next
         el.dispatchEvent(new VirtualEvent('input', { bubbles: true }))
       },
       text: async () => String((resolveSingle() as any).textContent ?? ''),
@@ -319,10 +339,11 @@ export class VirtualPage implements AsyncDisposable {
     const element = await this.waitForSelector(selector)
     if (!element)
       throw new Error(`Element not found: ${selector}`)
-    const currentValue = (element as any).value ?? element.getAttribute('value') ?? ''
+    const anyEl = element as any
+    const currentValue = anyEl.value ?? element.getAttribute('value') ?? ''
     const next = currentValue + text
     element.setAttribute('value', next)
-    ;(element as any).value = next
+    anyEl.value = next
     element.dispatchEvent(new VirtualEvent('input', { bubbles: true }))
   }
 
@@ -330,8 +351,9 @@ export class VirtualPage implements AsyncDisposable {
     const element = await this.waitForSelector(selector)
     if (!element)
       throw new Error(`Element not found: ${selector}`)
+    const anyEl = element as any
     element.setAttribute('value', text)
-    ;(element as any).value = text
+    anyEl.value = text
     element.dispatchEvent(new VirtualEvent('input', { bubbles: true }))
     element.dispatchEvent(new VirtualEvent('change', { bubbles: true }))
   }
@@ -340,8 +362,9 @@ export class VirtualPage implements AsyncDisposable {
     const element = await this.waitForSelector(selector)
     if (!element)
       throw new Error(`Element not found: ${selector}`)
+    const anyEl = element as any
     element.setAttribute('value', '')
-    ;(element as any).value = ''
+    anyEl.value = ''
     element.dispatchEvent(new VirtualEvent('input', { bubbles: true }))
     element.dispatchEvent(new VirtualEvent('change', { bubbles: true }))
   }
@@ -350,8 +373,9 @@ export class VirtualPage implements AsyncDisposable {
     const element = await this.waitForSelector(selector)
     if (!element)
       throw new Error(`Element not found: ${selector}`)
+    const anyEl = element as any
     element.setAttribute('value', value)
-    ;(element as any).value = value
+    anyEl.value = value
     element.dispatchEvent(new VirtualEvent('change', { bubbles: true }))
   }
 
@@ -359,8 +383,9 @@ export class VirtualPage implements AsyncDisposable {
     const element = await this.waitForSelector(selector)
     if (!element)
       throw new Error(`Element not found: ${selector}`)
+    const anyEl = element as any
     element.setAttribute('checked', 'true')
-    ;(element as any).checked = true
+    anyEl.checked = true
     element.dispatchEvent(new VirtualEvent('change', { bubbles: true }))
   }
 
@@ -368,8 +393,9 @@ export class VirtualPage implements AsyncDisposable {
     const element = await this.waitForSelector(selector)
     if (!element)
       throw new Error(`Element not found: ${selector}`)
+    const anyEl = element as any
     element.removeAttribute('checked')
-    ;(element as any).checked = false
+    anyEl.checked = false
     element.dispatchEvent(new VirtualEvent('change', { bubbles: true }))
   }
 
@@ -591,16 +617,33 @@ export class VirtualPage implements AsyncDisposable {
     return new Promise(resolve => setTimeout(resolve, ms))
   }
 
-  async press(key: string): Promise<void> {
-    const target = this.document.body || this.document.documentElement
+  async press(key: string, selector?: string): Promise<void> {
+    const target = (selector ? await this.querySelector(selector) : null) || this.document.body || this.document.documentElement
     if (target) {
       const down = new VirtualEvent('keydown', { bubbles: true, cancelable: true }) as any
       down.key = key
       target.dispatchEvent(down)
+      if (key === 'Enter') {
+        let cur: any = target
+        while (cur) {
+          if (String(cur.tagName ?? '').toUpperCase() === 'FORM') {
+            cur.dispatchEvent(new VirtualEvent('submit', { bubbles: true, cancelable: true }))
+            break
+          }
+          cur = cur.parentNode
+        }
+      }
       const up = new VirtualEvent('keyup', { bubbles: true, cancelable: true }) as any
       up.key = key
       target.dispatchEvent(up)
     }
+  }
+
+  async submit(selector: string = 'form'): Promise<void> {
+    const form = await this.waitForSelector(selector)
+    if (!form)
+      throw new Error(`Form not found: ${selector}`)
+    form.dispatchEvent(new VirtualEvent('submit', { bubbles: true, cancelable: true }))
   }
 
   async focus(selector: string): Promise<void> {
@@ -726,6 +769,14 @@ export class VirtualPage implements AsyncDisposable {
     const errs = this.consoleLogs.filter(l => l.type === 'error')
     if (errs.length > 0)
       throw new Error(`Unexpected console errors:\n  ${errs.map(e => e.message).join('\n  ')}`)
+    return this
+  }
+
+  async assertNoRawTranslationKeys(pattern: RegExp = /\b[a-z][a-z0-9_-]*\.[a-z][a-z0-9_-]*\.[a-z][a-z0-9_-]*\b/g): Promise<this> {
+    const bodyText = String((this.document.body as any)?.textContent ?? '')
+    const matches = (bodyText.match(pattern) ?? []).filter(m => !/\.(?:com|org|net|io|dev|js|ts|css|html|json|png|svg)$/i.test(m))
+    if (matches.length > 0)
+      throw new Error(`Detected possible raw i18n translation keys in DOM: ${matches.join(', ')}`)
     return this
   }
 

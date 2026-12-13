@@ -16,8 +16,9 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import process from 'node:process'
 import { buildBrowserA11yScript, formatA11yViolations } from './a11y'
+import { prepareMacChrome } from './chrome'
 import { allocatePort, sleep, terminateSubprocess } from './process'
-import { assertVisualSnapshot } from './snapshots'
+import { assertNonBlankImage, assertVisualSnapshot } from './snapshots'
 
 export type BrowserType = 'chromium' | 'firefox'
 
@@ -30,6 +31,8 @@ export interface BrowserOptions {
   slowMo?: number
   devtools?: boolean
   executablePath?: string
+  /** On macOS, clone Chrome without GoogleUpdater keys to prevent mid-run SIGTERM. */
+  isolateMacUpdater?: boolean
 }
 
 export interface ElementHandle {
@@ -481,7 +484,8 @@ export class Page implements AsyncDisposable {
       let nodes = [];
       if (spec.mode === 'css') {
         nodes = Array.from(document.querySelectorAll(spec.value));
-      } else if (spec.mode === 'role') {
+      }
+      else if (spec.mode === 'role') {
         const sel = roleMap[spec.value] || '[role="' + spec.value + '"]';
         nodes = Array.from(document.querySelectorAll(sel));
         if (spec.roleName) {
@@ -491,7 +495,8 @@ export class Page implements AsyncDisposable {
             return label.includes(needle);
           });
         }
-      } else if (spec.mode === 'text') {
+      }
+      else if (spec.mode === 'text') {
         const needle = spec.value;
         const all = Array.from(document.querySelectorAll('*'));
         nodes = all.filter(el => {
@@ -499,7 +504,8 @@ export class Page implements AsyncDisposable {
           if (!txt.includes(needle)) return false;
           return !Array.from(el.children).some(c => (c.textContent || '').trim().includes(needle));
         });
-      } else if (spec.mode === 'label') {
+      }
+      else if (spec.mode === 'label') {
         const needle = spec.value.toLowerCase();
         for (const lbl of Array.from(document.querySelectorAll('label'))) {
           if (!(lbl.textContent || '').toLowerCase().includes(needle)) continue;
@@ -510,7 +516,8 @@ export class Page implements AsyncDisposable {
         for (const el of Array.from(document.querySelectorAll('[aria-label]'))) {
           if ((el.getAttribute('aria-label') || '').toLowerCase().includes(needle)) nodes.push(el);
         }
-      } else if (spec.mode === 'placeholder') {
+      }
+      else if (spec.mode === 'placeholder') {
         nodes = Array.from(document.querySelectorAll('[placeholder]')).filter(el => (el.getAttribute('placeholder') || '').includes(spec.value));
       }
       if (spec.hasText) {
@@ -846,6 +853,105 @@ export class Page implements AsyncDisposable {
     await this.client.send('Emulation.setEmulatedMedia', {
       features: [{ name: 'prefers-color-scheme', value: scheme }],
     })
+  }
+
+  async emulateReducedMotion(mode: 'reduce' | 'no-preference' = 'reduce'): Promise<void> {
+    await this.client.send('Emulation.setEmulatedMedia', {
+      features: [{ name: 'prefers-reduced-motion', value: mode }],
+    })
+  }
+
+  async setTimezone(timezoneId: string): Promise<void> {
+    await this.client.send('Emulation.setTimezoneOverride', { timezoneId })
+  }
+
+  async setLocale(locale: string): Promise<void> {
+    await this.client.send('Emulation.setLocaleOverride', { locale })
+  }
+
+  async grantPermissions(permissions: string[], origin?: string): Promise<void> {
+    await this.client.send('Browser.grantPermissions', {
+      permissions,
+      ...(origin ? { origin } : {}),
+    })
+  }
+
+  async keyboardShortcut(shortcut: string): Promise<void> {
+    const parts = shortcut.split('+').map(p => p.trim())
+    const key = parts.pop() ?? ''
+    let modifiers = 0
+    for (const mod of parts) {
+      const lower = mod.toLowerCase()
+      if (lower === 'alt' || lower === 'option')
+        modifiers |= 1
+      else if (lower === 'ctrl' || lower === 'control')
+        modifiers |= 2
+      else if (lower === 'meta' || lower === 'cmd' || lower === 'command')
+        modifiers |= 4
+      else if (lower === 'shift')
+        modifiers |= 8
+    }
+    await this.client.send('Input.dispatchKeyEvent', { type: 'keyDown', key, modifiers })
+    await this.client.send('Input.dispatchKeyEvent', { type: 'keyUp', key, modifiers })
+  }
+
+  async waitForLoadState(state: 'load' | 'domcontentloaded' | 'networkidle' = 'networkidle', options?: { timeout?: number }): Promise<void> {
+    const timeout = options?.timeout ?? this.timeout
+    const deadline = Date.now() + timeout
+    if (state === 'domcontentloaded' || state === 'load') {
+      const targetStates = state === 'domcontentloaded' ? ['interactive', 'complete'] : ['complete']
+      while (Date.now() < deadline) {
+        const rs = await this.evaluate(() => document.readyState)
+        if (targetStates.includes(rs))
+          return
+        await sleep(30)
+      }
+      throw new Error(`Timed out waiting for load state "${state}"`)
+    }
+
+    // networkidle: wait until no new network activity for 250ms
+    await this.initAuditing()
+    let lastCount = this.networkRequests.size
+    let stableSince = Date.now()
+    while (Date.now() < deadline) {
+      const cur = this.networkRequests.size
+      if (cur !== lastCount) {
+        lastCount = cur
+        stableSince = Date.now()
+      }
+      else if (Date.now() - stableSince >= 250) {
+        return
+      }
+      await sleep(50)
+    }
+  }
+
+  async waitForResponse(pattern: string | RegExp, options?: { timeout?: number }): Promise<NetworkRecord> {
+    await this.initAuditing()
+    const timeout = options?.timeout ?? this.timeout
+    const deadline = Date.now() + timeout
+    while (Date.now() < deadline) {
+      for (const rec of this.networkRequests.values()) {
+        if (rec.status === undefined)
+          continue
+        const ok = pattern instanceof RegExp ? pattern.test(rec.url) : rec.url.includes(pattern)
+        if (ok)
+          return rec
+      }
+      await sleep(40)
+    }
+    throw new Error(`Timed out waiting for network response matching ${String(pattern)}`)
+  }
+
+  async assertNonBlankScreenshot(): Promise<Buffer> {
+    const buf = await this.screenshot()
+    assertNonBlankImage(new Uint8Array(buf), 'page screenshot')
+    return buf
+  }
+
+  /** Return a Dusk-style single-`await` thenable fluent action chain on this page. */
+  chain(): PageChain {
+    return new PageChain(this)
   }
 
   // --- Advanced Mouse Interactions (Center-Point) ---
@@ -1471,6 +1577,7 @@ export class Browser implements AsyncDisposable {
       slowMo: options.slowMo || 0,
       devtools: options.devtools || false,
       executablePath: options.executablePath || '',
+      isolateMacUpdater: options.isolateMacUpdater ?? process.env.BESTING_ISOLATE_MAC_CHROME === '1',
     }
   }
 
@@ -1502,9 +1609,12 @@ export class Browser implements AsyncDisposable {
   }
 
   private async launchChrome(): Promise<void> {
-    const chromePath = this.options.executablePath || findChrome()
-    if (!chromePath)
+    const rawChromePath = this.options.executablePath || findChrome()
+    if (!rawChromePath)
       throw new Error('Chrome/Chromium not found. Please install Chrome or run "besting setup-browser".')
+    const chromePath = (!this.options.executablePath && this.options.isolateMacUpdater)
+      ? prepareMacChrome(rawChromePath)
+      : rawChromePath
 
     this.debugPort = allocatePort()
     this.userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'besting-chrome-'))
@@ -1624,9 +1734,139 @@ export class Browser implements AsyncDisposable {
   }
 }
 
-export function browser(options?: BrowserOptions): Browser {
-  return new Browser(options)
+export class PageChain implements PromiseLike<Page> {
+  private readonly page: Page
+  private readonly steps: Array<() => Promise<void>> = []
+  private execution: Promise<Page> | null = null
+
+  constructor(page: Page) {
+    this.page = page
+  }
+
+  private enqueue(fn: () => Promise<void>): this {
+    this.steps.push(fn)
+    return this
+  }
+
+  visit(url: string): this {
+    return this.enqueue(() => this.page.visit(url))
+  }
+
+  click(selector: string): this {
+    return this.enqueue(() => this.page.click(selector))
+  }
+
+  clickRole(role: string, options?: { name?: string }): this {
+    return this.enqueue(() => this.page.getByRole(role, options).click())
+  }
+
+  fill(selector: string, text: string): this {
+    return this.enqueue(() => this.page.fill(selector, text))
+  }
+
+  fillLabel(label: string, text: string): this {
+    return this.enqueue(() => this.page.getByLabel(label).fill(text))
+  }
+
+  press(key: string): this {
+    return this.enqueue(() => this.page.press(key))
+  }
+
+  waitForUrl(pattern: string | RegExp): this {
+    return this.enqueue(async () => {
+      await this.page.waitForUrl(pattern)
+    })
+  }
+
+  waitForText(text: string): this {
+    return this.enqueue(() => this.page.waitForText(text))
+  }
+
+  assertSee(text: string): this {
+    return this.enqueue(() => this.page.assertSee(text))
+  }
+
+  assertDontSee(text: string): this {
+    return this.enqueue(() => this.page.assertDontSee(text))
+  }
+
+  assertNoConsoleErrors(): this {
+    return this.enqueue(async () => {
+      this.page.assertNoConsoleErrors()
+    })
+  }
+
+  assertAccessible(options?: A11yAuditOptions): this {
+    return this.enqueue(async () => {
+      await this.page.assertAccessible(options)
+    })
+  }
+
+  async run(): Promise<Page> {
+    for (const step of this.steps)
+      await step()
+    return this.page
+  }
+
+  then<TResult1 = Page, TResult2 = never>(
+    // eslint-disable-next-line pickier/no-unused-vars
+    onfulfilled?: ((value: Page) => TResult1 | PromiseLike<TResult1>) | null,
+    // eslint-disable-next-line pickier/no-unused-vars
+    onrejected?: ((reason: any) => TResult2 | PromiseLike<TResult2>) | null,
+  ): Promise<TResult1 | TResult2> {
+    this.execution ??= this.run()
+    return this.execution.then(onfulfilled, onrejected)
+  }
 }
+
+/**
+ * Warm shared browser pool that keeps one browser alive and hands out isolated
+ * `BrowserContext` pages in milliseconds instead of cold-launching per test.
+ */
+export class BrowserPool implements AsyncDisposable {
+  private readonly options: BrowserOptions
+  private instance: Browser | null = null
+
+  constructor(options: BrowserOptions = {}) {
+    this.options = options
+  }
+
+  async acquire(): Promise<Page> {
+    if (!this.instance) {
+      this.instance = new Browser(this.options)
+      await this.instance.launch()
+    }
+    return this.instance.newPage({ isolatedContext: true })
+  }
+
+  async withPage<T>(fn: (page: Page) => Promise<T>): Promise<T> {
+    await using page = await this.acquire()
+    return await fn(page)
+  }
+
+  async close(): Promise<void> {
+    if (this.instance) {
+      await this.instance.close()
+      this.instance = null
+    }
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.close()
+  }
+}
+
+export interface BrowserFactory {
+  (options?: BrowserOptions): Browser
+  pool: (options?: BrowserOptions) => BrowserPool
+}
+
+export const browser: BrowserFactory = Object.assign(
+  (options?: BrowserOptions): Browser => new Browser(options),
+  {
+    pool: (options?: BrowserOptions): BrowserPool => new BrowserPool(options),
+  },
+)
 
 export async function browse(
   callback: (page: Page) => Promise<void>,
