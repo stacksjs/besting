@@ -6,7 +6,7 @@
 
 # Besting
 
-The fluent, Pest + Playwright + Laravel-inspired testing framework built for **Bun**, **JavaScript**, **TypeScript**, **STX**, **Craft**, and **Stacks**.
+The fluent, Pest + Playwright + Laravel-inspired testing framework built for **Bun**, **JavaScript**, **TypeScript**, **stx**, **Craft**, and **Stacks**.
 
 ## Highlights
 
