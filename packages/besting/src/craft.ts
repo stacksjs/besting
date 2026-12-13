@@ -525,7 +525,7 @@ export class CraftApp implements AsyncDisposable {
       if (s.sessionFailure)
         return true
       const main = s.windows.find(w => w.name === 'main') ?? s.windows[0]
-      if (!main || !main.shown || main.nodes.length === 0)
+      if (!main || main.shown === false || main.nodes.length === 0)
         return false
       if (this.requireSession && s.sessionAuthorized === false)
         return false
@@ -786,7 +786,7 @@ export class CraftApp implements AsyncDisposable {
 
   async waitForWindow(windowName: string, timeoutMs: number = this.defaultTimeout): Promise<CraftWindowSnapshot> {
     await this.waitUntil(
-      s => s.windows.some(w => w.name === windowName && w.shown),
+      s => s.windows.some(w => w.name === windowName && w.shown !== false),
       `window "${windowName}" to open`,
       timeoutMs,
     )
@@ -874,8 +874,8 @@ export class CraftApp implements AsyncDisposable {
     return this
   }
 
-  async assertNonBlankScreenshot(windowName: string = 'main'): Promise<this> {
-    const shotPath = await this.screenshot(undefined, windowName)
+  async assertNonBlankScreenshot(windowName: string = 'main', destPath?: string): Promise<this> {
+    const shotPath = await this.screenshot(destPath, windowName)
     assertNonBlankImage(new Uint8Array(fs.readFileSync(shotPath)))
     return this
   }

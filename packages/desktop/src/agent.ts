@@ -517,7 +517,8 @@ export function startBestingDesktopAgent(options: DesktopAgentOptions = {}): Des
     try {
       const changed = await getGitChangedFiles(abs)
       gitChangedSources = changed
-        .filter((f: string) => SOURCE_FILE_RE.test(f) && !TEST_FILE_RE.test(f) && !f.endsWith('.d.ts'))
+        .map((f: string) => path.isAbsolute(f) ? path.relative(abs, f).replaceAll('\\', '/') : f.replaceAll('\\', '/'))
+        .filter((f: string) => !f.startsWith('..') && SOURCE_FILE_RE.test(f) && !TEST_FILE_RE.test(f) && !f.endsWith('.d.ts'))
         .slice(0, 20)
     }
     catch {}
@@ -737,7 +738,8 @@ export function startBestingDesktopAgent(options: DesktopAgentOptions = {}): Des
           try {
             const changed = await getGitChangedFiles(workspace)
             targetFiles = changed
-              .filter((f: string) => SOURCE_FILE_RE.test(f) && !TEST_FILE_RE.test(f) && !f.endsWith('.d.ts'))
+              .map((f: string) => path.isAbsolute(f) ? path.relative(workspace, f).replaceAll('\\', '/') : f.replaceAll('\\', '/'))
+              .filter((f: string) => !f.startsWith('..') && SOURCE_FILE_RE.test(f) && !TEST_FILE_RE.test(f) && !f.endsWith('.d.ts'))
               .slice(0, 3)
           }
           catch {}

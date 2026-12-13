@@ -271,6 +271,77 @@ const sectionTitle = derived(() => {
   return 'Overview'
 })
 
+const overviewStatusText = derived(() => {
+  if (busyLabel())
+    return busyLabel()
+  const st = workspaceState()
+  return st ? `Updated ${formatRelativeTime(st.updatedAt)}` : 'Besting'
+})
+
+const sidebarMetaText = derived(() => {
+  const doc = doctorReport()
+  const right = busyLabel() || (doc ? `Bun ${doc.bun}` : 'Ready')
+  return `${testCounts().total} test files · ${right}`
+})
+
+const mutationHeadlineText = derived(() => {
+  const m = mutationSummary()
+  return m ? `${m.score.toFixed(1)}%` : 'Ready'
+})
+
+const mutationSubtext = derived(() => {
+  const m = mutationSummary()
+  return m ? `${m.killed} killed · ${m.survived} survived` : `${gitChangedSources().length} source files ready`
+})
+
+const doctorHeadlineText = derived(() => {
+  const doc = doctorReport()
+  return doc ? `Bun ${doc.bun}` : 'Checking...'
+})
+
+const activeTestStatus = derived(() => activeTestRow()?.status ?? 'unrun')
+const activeTestFileName = derived(() => activeTestRow()?.file ?? '')
+const activeTestDurationText = derived(() => {
+  const row = activeTestRow()
+  return row && row.durationMs > 0 ? formatDuration(row.durationMs) : 'Not timed yet'
+})
+const activeTestExitText = derived(() => {
+  const row = activeTestRow()
+  return row && row.exitCode !== null ? `Exit ${row.exitCode}` : ''
+})
+const activeTestLeakWarning = derived(() => activeTestRow()?.leakWarning ?? '')
+const activeTestTraceText = derived(() => {
+  const row = activeTestRow()
+  if (!row)
+    return ''
+  const raw = (row.stderr || row.stdout || '').trim()
+  return raw || 'No output captured yet. Click Run File to execute this spec in Besting.'
+})
+
+const activeMutantTitle = derived(() => activeMutant()?.mutant.mutator ?? '')
+const activeMutantLocation = derived(() => {
+  const m = activeMutant()?.mutant
+  return m ? `${m.file}:${m.line}:${m.column}` : ''
+})
+const activeMutantOriginal = derived(() => activeMutant()?.mutant.original ?? '')
+const activeMutantReplacement = derived(() => activeMutant()?.mutant.replacement ?? '')
+const mutationScoreText = derived(() => {
+  const m = mutationSummary()
+  return m ? `${m.score.toFixed(1)}%` : '0.0%'
+})
+const mutationCountsText = derived(() => {
+  const m = mutationSummary()
+  return m ? `${m.killed} killed · ${m.survived} survived` : ''
+})
+const pruneButtonText = derived(() => {
+  const n = auditReport()?.orphanSnapshots.length ?? 0
+  return `Prune ${n} Orphans`
+})
+const canInitConfig = derived(() => {
+  const d = doctorReport()
+  return Boolean(d && !d.hasConfig)
+})
+
 const sortLabel = derived(() => {
   const s = testSort()
   if (s === 'slowest')
@@ -828,7 +899,7 @@ onMount(() => {
         <View class="overflow-hidden h-[4px] rounded-full" style="background-color: #ffffff26">
           <View class="h-[4px] rounded-full" :style="'background-color: #ffffff; width: ' + Math.max(8, passRate()) + '%'" />
         </View>
-        <Text class="text-[10px]" style="color: #ffffffa8" :numberOfLines="1" :text="testCounts().total + ' test files · ' + (busyLabel() || (doctorReport() ? ('Bun ' + doctorReport()!.bun) : 'Ready'))" />
+        <Text class="text-[10px]" style="color: #ffffffa8" :numberOfLines="1" :text="sidebarMetaText()" />
       </Pressable>
 
       <View class="flex-row gap-[6px] items-center pt-[2px] px-[8px]">
@@ -842,7 +913,7 @@ onMount(() => {
   <View :if="activeSection() === 'overview'" testID="overview-pane" class="flex-1 flex-col min-w-0">
     <!-- Top Transparent Toolbar -->
     <View class="flex-row items-center justify-between px-[24px] h-[48px]">
-      <Text class="font-medium text-[12px]" style="color: #ffffffb8" :text="busyLabel() || (workspaceState() ? ('Updated ' + formatRelativeTime(workspaceState()!.updatedAt)) : 'Besting')" />
+      <Text class="font-medium text-[12px]" style="color: #ffffffb8" :text="overviewStatusText()" />
       <Text class="font-semibold text-[13px]" style="color: #ffffffeb" :text="'Overview'" />
       <View class="flex-row gap-[8px] items-center">
         <Pressable testID="overview-run-changed" class="flex-row gap-[6px] items-center justify-center px-[12px] h-[28px] hover:bg-[#ffffff2c] rounded-full" style="background-color: #ffffff1c" @click="runSuite({ changed: true })">
@@ -872,7 +943,7 @@ onMount(() => {
 
         <!-- Hero Health Ring Stage -->
         <View class="flex-col gap-[16px] items-center pt-[6px]">
-          <View class="items-center justify-center h-[126px] w-[126px] border-[4px] rounded-full shadow-lg" style="background-color: #ffffff14; border-color: #ffffff52">
+          <View class="items-center justify-center h-[126px] w-[126px] border-[3px] rounded-[63px]" style="background-color: #ffffff16; border-color: #ffffff52">
             <Text class="font-bold text-[34px] text-center" style="color: #ffffff" :text="passRate() + '%'" />
             <Text class="font-bold text-[9px] text-center" style="color: #a7f3d0" :text="healthHeadline()" />
           </View>
@@ -936,8 +1007,8 @@ onMount(() => {
               </View>
               <View class="flex-row items-end justify-between pt-[16px]">
                 <View class="flex-col gap-[2px]">
-                  <Text class="font-bold text-[26px]" style="color: #ffffff" :text="mutationSummary() ? (mutationSummary()!.score.toFixed(1) + '%') : 'Ready'" />
-                  <Text class="text-[12px]" style="color: #ffffffbf" :text="mutationSummary() ? (mutationSummary()!.killed + ' killed · ' + mutationSummary()!.survived + ' survived') : (gitChangedSources().length + ' source files ready')" />
+                  <Text class="font-bold text-[26px]" style="color: #ffffff" :text="mutationHeadlineText()" />
+                  <Text class="text-[12px]" style="color: #ffffffbf" :text="mutationSubtext()" />
                 </View>
                 <View class="items-center justify-center px-[12px] h-[24px] rounded-full" style="background-color: #ffffff22">
                   <Text class="font-semibold text-[11px]" style="color: #ffffff" :text="'Mutate'" />
@@ -984,7 +1055,7 @@ onMount(() => {
               </View>
               <View class="flex-row items-end justify-between pt-[16px]">
                 <View class="flex-col gap-[2px]">
-                  <Text class="font-bold text-[22px]" style="color: #ffffff" :text="doctorReport() ? ('Bun ' + doctorReport()!.bun) : 'Checking...'" />
+                  <Text class="font-bold text-[22px]" style="color: #ffffff" :text="doctorHeadlineText()" />
                   <Text class="text-[12px]" style="color: #ffffffbf" :text="(doctorReport()?.chrome ? 'Chrome ready' : 'Virtual DOM') + ' · ' + (doctorReport()?.hasConfig ? 'besting.config.ts' : 'Zero-config')" />
                 </View>
                 <View class="items-center justify-center px-[12px] h-[24px] rounded-full" style="background-color: #ffffff22">
@@ -1093,7 +1164,7 @@ onMount(() => {
         class="flex-1 min-h-0"
       >
         <!-- Master Test File List -->
-        <ScrollView minSize="270" class="flex-1">
+        <ScrollView minSize="280" class="shrink-0 w-[340px] border-r" style="border-color: separator">
           <View class="flex-col gap-[4px] p-[12px]">
             <View :if="filteredTestFiles().length === 0" class="flex-col gap-[8px] items-center justify-center py-[48px]">
               <Icon symbol="checkmark.seal.fill" class="h-[28px] w-[28px]" style="color: #0284c7" />
@@ -1127,19 +1198,19 @@ onMount(() => {
           <View :if="activeTestRow()" class="flex-col gap-[16px] p-[20px]">
             <View class="flex-col gap-[10px]">
               <View class="flex-row gap-[8px] items-center">
-                <View class="px-[8px] py-[3px] rounded-full" :style="'background-color: ' + statusDotColor(activeTestRow()!.status) + '22'">
-                  <Text class="font-bold text-[10px]" :style="'color: ' + statusDotColor(activeTestRow()!.status)" :text="statusBadgeText(activeTestRow()!.status)" />
+                <View class="px-[8px] py-[3px] rounded-full" :style="'background-color: ' + statusDotColor(activeTestStatus()) + '22'">
+                  <Text class="font-bold text-[10px]" :style="'color: ' + statusDotColor(activeTestStatus())" :text="statusBadgeText(activeTestStatus())" />
                 </View>
-                <Text class="font-medium text-[11px]" style="color: secondaryLabel" :text="activeTestRow()!.durationMs > 0 ? formatDuration(activeTestRow()!.durationMs) : 'Not timed yet'" />
-                <Text :if="activeTestRow()!.exitCode !== null" class="text-[11px]" style="color: secondaryLabel" :text="'Exit ' + activeTestRow()!.exitCode" />
+                <Text class="font-medium text-[11px]" style="color: secondaryLabel" :text="activeTestDurationText()" />
+                <Text :if="activeTestExitText().length > 0" class="text-[11px]" style="color: secondaryLabel" :text="activeTestExitText()" />
               </View>
-              <Text class="font-bold text-[16px]" style="color: label" :text="activeTestRow()!.file" />
+              <Text class="font-bold text-[16px]" style="color: label" :text="activeTestFileName()" />
               <View class="flex-row flex-wrap gap-[8px] items-center">
-                <Pressable class="flex-row gap-[6px] items-center justify-center px-[12px] h-[30px] rounded-[8px]" style="background-color: #0284c7" @click="runSuite({ patterns: [activeTestRow()!.file] })">
+                <Pressable class="flex-row gap-[6px] items-center justify-center px-[12px] h-[30px] rounded-[8px]" style="background-color: #0284c7" @click="runSuite({ patterns: [activeTestFileName()] })">
                   <Icon symbol="play.fill" class="h-[11px] w-[11px]" style="color: #ffffff" />
                   <Text class="font-semibold text-[12px]" style="color: #ffffff" :text="'Run File'" />
                 </Pressable>
-                <Pressable class="flex-row gap-[6px] items-center justify-center px-[12px] h-[30px] border rounded-[8px]" style="border-color: separator; background-color: controlBackground" @click="openFileInEditor(activeTestRow()!.file)">
+                <Pressable class="flex-row gap-[6px] items-center justify-center px-[12px] h-[30px] border rounded-[8px]" style="border-color: separator; background-color: controlBackground" @click="openFileInEditor(activeTestFileName())">
                   <Icon symbol="chevron.left.forwardslash.chevron.right" class="h-[11px] w-[11px]" style="color: label" />
                   <Text class="font-medium text-[12px]" style="color: label" :text="'Open in Editor'" />
                 </Pressable>
@@ -1150,8 +1221,8 @@ onMount(() => {
               </View>
             </View>
 
-            <View :if="activeTestRow()!.leakWarning" class="p-[12px] border rounded-[10px]" style="background-color: #f59e0b16; border-color: #f59e0b50">
-              <Text class="font-semibold text-[12px]" style="color: #d97706" :text="activeTestRow()!.leakWarning" />
+            <View :if="activeTestLeakWarning().length > 0" class="p-[12px] border rounded-[10px]" style="background-color: #f59e0b16; border-color: #f59e0b50">
+              <Text class="font-semibold text-[12px]" style="color: #d97706" :text="activeTestLeakWarning()" />
             </View>
 
             <View class="flex-col gap-[8px]">
@@ -1160,7 +1231,7 @@ onMount(() => {
                 <Text
                   class="font-mono text-[11px]"
                   style="color: label"
-                  :text="(activeTestRow()!.stderr || activeTestRow()!.stdout || 'No output captured yet. Click Run File to execute this spec in Besting.').trim()"
+                  :text="activeTestTraceText()"
                 />
               </View>
             </View>
@@ -1225,14 +1296,14 @@ onMount(() => {
         autosaveName="besting-mutations-split"
         class="flex-1 min-h-0"
       >
-        <ScrollView minSize="270" class="flex-1">
+        <ScrollView minSize="270" class="shrink-0 w-[340px] border-r" style="border-color: separator">
           <View class="flex-col gap-[4px] p-[12px]">
             <View class="flex-row items-center justify-between mb-[6px] p-[12px] border rounded-[12px]" style="background-color: controlBackground; border-color: separator">
               <View class="flex-col gap-[2px]">
-                <Text class="font-bold text-[22px]" style="color: #7c3aed" :text="mutationSummary()!.score.toFixed(1) + '%'" />
+                <Text class="font-bold text-[22px]" style="color: #7c3aed" :text="mutationScoreText()" />
                 <Text class="text-[11px]" style="color: secondaryLabel" :text="'Mutation Score'" />
               </View>
-              <Text class="font-medium text-[11px]" style="color: secondaryLabel" :text="mutationSummary()!.killed + ' killed · ' + mutationSummary()!.survived + ' survived'" />
+              <Text class="font-medium text-[11px]" style="color: secondaryLabel" :text="mutationCountsText()" />
             </View>
             <View :if="filteredMutants().length === 0" class="items-center justify-center py-[32px]">
               <Text class="font-semibold text-[13px]" style="color: #059669" :text="'Zero surviving mutants in this filter!'" />
@@ -1259,11 +1330,11 @@ onMount(() => {
         <ScrollView minSize="340" class="flex-1">
           <View :if="activeMutant()" class="flex-col gap-[16px] p-[20px]">
             <View class="flex-col gap-[6px]">
-              <Text class="font-bold text-[16px]" style="color: label" :text="activeMutant()!.mutant.mutator" />
-              <Text class="font-mono text-[12px]" style="color: secondaryLabel" :text="activeMutant()!.mutant.file + ':' + activeMutant()!.mutant.line + ':' + activeMutant()!.mutant.column" />
+              <Text class="font-bold text-[16px]" style="color: label" :text="activeMutantTitle()" />
+              <Text class="font-mono text-[12px]" style="color: secondaryLabel" :text="activeMutantLocation()" />
             </View>
             <View class="flex-row gap-[8px]">
-              <Pressable class="flex-row gap-[6px] items-center justify-center px-[12px] h-[30px] border rounded-[8px]" style="border-color: separator; background-color: controlBackground" @click="openFileInEditor(activeMutant()!.mutant.file, activeMutant()!.mutant.line)">
+              <Pressable class="flex-row gap-[6px] items-center justify-center px-[12px] h-[30px] border rounded-[8px]" style="border-color: separator; background-color: controlBackground" @click="activeMutant() && openFileInEditor(activeMutant().mutant.file, activeMutant().mutant.line)">
                 <Icon symbol="chevron.left.forwardslash.chevron.right" class="h-[11px] w-[11px]" style="color: label" />
                 <Text class="font-medium text-[12px]" style="color: label" :text="'Open Line in Editor'" />
               </Pressable>
@@ -1275,10 +1346,10 @@ onMount(() => {
             <View class="flex-col gap-[8px] p-[14px] border rounded-[12px]" style="background-color: controlBackground; border-color: separator">
               <Text class="font-semibold text-[11px]" style="color: secondaryLabel" :text="'MUTATION DIFF'" />
               <View class="px-[10px] py-[8px] rounded-[8px]" style="background-color: #ef44441a">
-                <Text class="font-mono text-[12px]" style="color: #dc2626" :text="'- ' + activeMutant()!.mutant.original" />
+                <Text class="font-mono text-[12px]" style="color: #dc2626" :text="'- ' + activeMutantOriginal()" />
               </View>
               <View class="px-[10px] py-[8px] rounded-[8px]" style="background-color: #10b9811a">
-                <Text class="font-mono text-[12px]" style="color: #059669" :text="'+ ' + activeMutant()!.mutant.replacement" />
+                <Text class="font-mono text-[12px]" style="color: #059669" :text="'+ ' + activeMutantReplacement()" />
               </View>
             </View>
           </View>
@@ -1297,9 +1368,9 @@ onMount(() => {
           <View class="flex-row gap-[8px]">
             <Pressable :if="(auditReport()?.orphanSnapshots.length ?? 0) > 0" class="flex-row gap-[6px] items-center justify-center px-[12px] h-[30px] rounded-[8px]" style="background-color: #dc2626" @click="pruneOrphans()">
               <Icon symbol="trash.fill" class="h-[11px] w-[11px]" style="color: #ffffff" />
-              <Text class="font-semibold text-[12px]" style="color: #ffffff" :text="'Prune ' + auditReport()!.orphanSnapshots.length + ' Orphans'" />
+              <Text class="font-semibold text-[12px]" style="color: #ffffff" :text="pruneButtonText()" />
             </Pressable>
-            <Pressable :if="doctorReport() && !doctorReport()!.hasConfig" class="flex-row gap-[6px] items-center justify-center px-[12px] h-[30px] border rounded-[8px]" style="border-color: separator; background-color: controlBackground" @click="scaffoldConfig()">
+            <Pressable :if="canInitConfig()" class="flex-row gap-[6px] items-center justify-center px-[12px] h-[30px] border rounded-[8px]" style="border-color: separator; background-color: controlBackground" @click="scaffoldConfig()">
               <Icon symbol="doc.badge.plus" class="h-[11px] w-[11px]" style="color: #d97706" />
               <Text class="font-medium text-[12px]" style="color: label" :text="'Init besting.config.ts'" />
             </Pressable>

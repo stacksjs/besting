@@ -40,6 +40,30 @@ const notice = state('')
 const busy = state(false)
 const appVersion = getAppVersionLabel()
 
+const doctorBunText = derived(() => {
+  const d = doctor()
+  return d ? `${d.bun} (${d.platform}/${d.arch})` : 'Checking...'
+})
+const doctorChromeText = derived(() => doctor()?.chrome || 'Not detected')
+const doctorFirefoxText = derived(() => doctor()?.firefox || 'Not detected')
+const doctorEcosystemText = derived(() => {
+  const d = doctor()
+  if (!d)
+    return 'Detecting...'
+  const parts: string[] = []
+  if (d.hasStx)
+    parts.push('stx ✓')
+  if (d.hasCraft)
+    parts.push('Craft ✓')
+  if (d.hasStacks)
+    parts.push('Stacks ✓')
+  return parts.length > 0 ? parts.join('  ') : 'Standard TS/JS'
+})
+const doctorConfigText = derived(() => (doctor()?.hasConfig ? 'Configured' : 'Zero-config defaults'))
+const doctorHasChrome = derived(() => Boolean(doctor()?.chrome))
+const doctorHasFirefox = derived(() => Boolean(doctor()?.firefox))
+const doctorHasConfig = derived(() => Boolean(doctor()?.hasConfig))
+
 const EDITORS: Array<{ id: PreferredEditor, label: string }> = [
   { id: 'cursor', label: 'Cursor' },
   { id: 'vscode', label: 'VS Code' },
@@ -337,23 +361,23 @@ onMount(() => {
         <View :if="doctor()" class="flex-col gap-[8px] p-[16px] border rounded-[12px]" style="background-color: controlBackground; border-color: separator">
           <View class="flex-row items-center justify-between py-[4px]">
             <Text class="text-[12px]" style="color: secondaryLabel" :text="'Bun Runtime'" />
-            <Text class="font-mono font-semibold text-[12px]" style="color: label" :text="doctor()!.bun + ' (' + doctor()!.platform + '/' + doctor()!.arch + ')'" />
+            <Text class="font-mono font-semibold text-[12px]" style="color: label" :text="doctorBunText()" />
           </View>
           <View class="flex-row items-center justify-between py-[4px]">
             <Text class="text-[12px]" style="color: secondaryLabel" :text="'Chromium (Dusk Browser)'" />
-            <Text class="font-mono text-[12px]" :style="doctor()!.chrome ? 'color: #059669' : 'color: secondaryLabel'" :text="doctor()!.chrome || 'Not detected'" />
+            <Text class="font-mono text-[12px]" :style="doctorHasChrome() ? 'color: #059669' : 'color: secondaryLabel'" :text="doctorChromeText()" />
           </View>
           <View class="flex-row items-center justify-between py-[4px]">
             <Text class="text-[12px]" style="color: secondaryLabel" :text="'Firefox (BiDi)'" />
-            <Text class="font-mono text-[12px]" :style="doctor()!.firefox ? 'color: #059669' : 'color: secondaryLabel'" :text="doctor()!.firefox || 'Not detected'" />
+            <Text class="font-mono text-[12px]" :style="doctorHasFirefox() ? 'color: #059669' : 'color: secondaryLabel'" :text="doctorFirefoxText()" />
           </View>
           <View class="flex-row items-center justify-between py-[4px]">
             <Text class="text-[12px]" style="color: secondaryLabel" :text="'Ecosystem Integration'" />
-            <Text class="font-medium text-[12px]" style="color: label" :text="(doctor()!.hasStx ? 'stx ✓  ' : '') + (doctor()!.hasCraft ? 'Craft ✓  ' : '') + (doctor()!.hasStacks ? 'Stacks ✓' : 'Standard TS/JS')" />
+            <Text class="font-medium text-[12px]" style="color: label" :text="doctorEcosystemText()" />
           </View>
           <View class="flex-row items-center justify-between py-[4px]">
             <Text class="text-[12px]" style="color: secondaryLabel" :text="'besting.config.ts'" />
-            <Text class="font-semibold text-[12px]" :style="doctor()!.hasConfig ? 'color: #059669' : 'color: secondaryLabel'" :text="doctor()!.hasConfig ? 'Configured' : 'Zero-config defaults'" />
+            <Text class="font-semibold text-[12px]" :style="doctorHasConfig() ? 'color: #059669' : 'color: secondaryLabel'" :text="doctorConfigText()" />
           </View>
         </View>
 
