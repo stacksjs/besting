@@ -1,4 +1,4 @@
-export type BestingReporter = 'pretty' | 'verbose' | 'dots' | 'json' | 'junit' | 'github-actions' | 'github-summary' | 'html' | 'ndjson'
+export type BestingReporter = 'pretty' | 'verbose' | 'dots' | 'json' | 'junit' | 'github-actions' | 'github-summary' | 'html' | 'ndjson' | 'silent'
 
 export type BestingEnvironment = 'bun' | 'virtual-dom' | 'browser'
 

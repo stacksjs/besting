@@ -540,6 +540,8 @@ export async function runBesting(options: RunnerOptions = {}): Promise<RunSummar
 }
 
 function emitReport(summary: RunSummary, reporter: BestingReporter, htmlOutPath?: string): void {
+  if (reporter === 'silent')
+    return
   if (reporter === 'json') {
     // eslint-disable-next-line no-console
     console.log(JSON.stringify(summary, null, 2))
