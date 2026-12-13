@@ -7,12 +7,14 @@
  * queries, and story snapshot runners.
  */
 import type { A11yAuditOptions, A11yAuditResult } from './a11y'
+import type { ApiTarget, TestResponse } from './api'
 import type { SnapshotMatchResult, SnapshotOptions } from './snapshots'
 import type { VirtualLocator } from './virtual-page'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 import process from 'node:process'
 import { VirtualEvent } from 'very-happy-dom'
+import { http } from './api'
 import { parseByteSize } from './bench'
 import { command } from './command'
 import { installStxDomShims, shimAttributes } from './dom'
@@ -1293,6 +1295,161 @@ function isValidCrosswindToken(token: string, allowCustom?: readonly RegExp[]): 
   return CROSSWIND_KNOWN_PREFIXES.has(prefix)
 }
 
+// =============================================================================
+// Wave 3 STX 3.0: Streaming SSR, Islands, SEO, PWA, Linter, Form/CSRF, SSG & Stores
+// =============================================================================
+
+export class StxStreamTestResult {
+  readonly chunkList: string[]
+  readonly html: string
+
+  constructor(chunks: string[]) {
+    this.chunkList = chunks
+    this.html = chunks.join('')
+  }
+
+  chunks(): string[] {
+    return [...this.chunkList]
+  }
+
+  fullHtml(): string {
+    return this.html
+  }
+
+  assertShellBefore(laterText: string, shellMarker: string = '<html'): this {
+    const shellIdx = this.chunkList.findIndex(c => c.includes(shellMarker))
+    const laterIdx = this.chunkList.findIndex(c => c.includes(laterText))
+    if (shellIdx === -1)
+      throw new Error(`Streaming shell marker "${shellMarker}" not found in any chunk.`)
+    if (laterIdx === -1)
+      throw new Error(`Expected streamed content "${laterText}" not found in any chunk.`)
+    if (shellIdx > laterIdx)
+      throw new Error(`Expected shell chunk (${shellIdx}) to stream before "${laterText}" (${laterIdx}).`)
+    return this
+  }
+
+  assertSuspenseResolved(fallbackText: string, resolvedText: string): this {
+    const fbIdx = this.html.indexOf(fallbackText)
+    const resIdx = this.html.indexOf(resolvedText)
+    if (fbIdx === -1)
+      throw new Error(`Expected Suspense fallback "${fallbackText}" in streamed HTML.`)
+    if (resIdx === -1)
+      throw new Error(`Expected Suspense resolved content "${resolvedText}" in streamed HTML.`)
+    if (fbIdx > resIdx)
+      throw new Error(`Expected Suspense fallback "${fallbackText}" to stream before resolved content "${resolvedText}".`)
+    return this
+  }
+}
+
+export interface StxSeoExpectations {
+  title?: string | RegExp
+  maxTitleLength?: number
+  description?: boolean | string | RegExp
+  canonical?: boolean | string | RegExp
+  ogTitle?: boolean | string | RegExp
+  ogImage?: boolean | string | RegExp
+  twitterCard?: boolean | string
+  requireJsonLd?: boolean
+}
+
+export interface StxTemplateLintIssue {
+  rule: string
+  message: string
+}
+
+export class StxFormTester {
+  private readonly target: ApiTarget
+  private readonly pathname: string
+  private csrfToken: string | null = null
+  private csrfHeader = 'X-CSRF-TOKEN'
+  private csrfCookie = 'XSRF-TOKEN'
+  private fields: Record<string, string> = {}
+
+  constructor(target: ApiTarget, pathname: string) {
+    this.target = target
+    this.pathname = pathname
+  }
+
+  withCsrf(token: string = 'stx-csrf-token', options: { header?: string, cookie?: string } = {}): this {
+    this.csrfToken = token
+    if (options.header)
+      this.csrfHeader = options.header
+    if (options.cookie)
+      this.csrfCookie = options.cookie
+    return this
+  }
+
+  withFields(fields: Record<string, string>): this {
+    this.fields = { ...this.fields, ...fields }
+    return this
+  }
+
+  spoofMethod(method: 'PUT' | 'PATCH' | 'DELETE'): this {
+    this.fields._method = method
+    return this
+  }
+
+  async submit(): Promise<TestResponse> {
+    let client = http(this.target)
+    if (this.csrfToken)
+      client = client.withCookie(this.csrfCookie, this.csrfToken).withHeader(this.csrfHeader, this.csrfToken)
+    const body = { ...this.fields, ...(this.csrfToken ? { _token: this.csrfToken } : {}) }
+    return await client.post(this.pathname, body)
+  }
+
+  async assertRejectsMissingCsrf(expectedStatuses: readonly number[] = [403, 419]): Promise<this> {
+    const res = await http(this.target).post(this.pathname, this.fields)
+    if (!expectedStatuses.includes(res.status))
+      throw new Error(`Expected STX form ${this.pathname} without CSRF token to return [${expectedStatuses.join('/')}], got HTTP ${res.status}.`)
+    return this
+  }
+}
+
+export class StxStoreTester<T extends Record<string, unknown>> implements Disposable {
+  private readonly initial: T
+  private current: T
+  private readonly listeners = new Set<(state: T) => void>()
+
+  constructor(initialState: T) {
+    this.initial = structuredClone(initialState)
+    this.current = structuredClone(initialState)
+    registerTestCleanup(() => { this.reset() })
+  }
+
+  get(): T {
+    return this.current
+  }
+
+  set(patch: Partial<T>): this {
+    this.current = { ...this.current, ...patch }
+    for (const cb of this.listeners)
+      cb(this.current)
+    return this
+  }
+
+  subscribe(listener: (state: T) => void): () => void {
+    this.listeners.add(listener)
+    return () => { this.listeners.delete(listener) }
+  }
+
+  assertState(expected: Partial<T>): this {
+    for (const [k, v] of Object.entries(expected)) {
+      if (JSON.stringify(this.current[k]) !== JSON.stringify(v))
+        throw new Error(`Expected STX store "${k}"=${JSON.stringify(v)}, got ${JSON.stringify(this.current[k])}.`)
+    }
+    return this
+  }
+
+  reset(): this {
+    this.current = structuredClone(this.initial)
+    return this
+  }
+
+  [Symbol.dispose](): void {
+    this.reset()
+  }
+}
+
 export interface StxTestingDriver {
   installDomShims: typeof installStxDomShims
   shimAttributes: typeof shimAttributes
@@ -1315,6 +1472,17 @@ export interface StxTestingDriver {
   assertNoServerImportsInClient: (dirOrFiles: string | readonly string[], options?: { forbiddenImports?: readonly string[] }) => void
   assertCrosswindClassesValid: (htmlOrClasses: string, options?: { allowCustom?: readonly RegExp[] }) => void
   nativeBridge: () => StxNativeBridgeTester
+  stream: (responseOrTarget: Response | ApiTarget, pathname?: string) => Promise<StxStreamTestResult>
+  assertIslands: (html: string, options?: { count?: number, directives?: readonly string[], zeroClientJs?: boolean }) => void
+  assertSeo: (html: string, expectations?: StxSeoExpectations) => void
+  assertPwaValid: (distDir: string, options?: { manifestFile?: string, swFile?: string }) => void
+  lintTemplate: (templateOrPath: string, options?: { forbidRawHtml?: boolean }) => StxTemplateLintIssue[]
+  form: (target: ApiTarget, pathname: string) => StxFormTester
+  assertStaticSite: (distDir: string) => { htmlFiles: number, linksChecked: number }
+  assertThemeTokens: (css: string, requiredTokens: readonly string[]) => void
+  assertScopedStylesNoLeak: (css: string, scopeAttr: string) => void
+  store: <T extends Record<string, unknown>>(initialState: T) => StxStoreTester<T>
+  testComposer: <Ctx, Out>(composer: (ctx: Ctx) => Out | Promise<Out>, context: Ctx) => Promise<Out>
 }
 
 export const stx: StxTestingDriver = {
@@ -1623,5 +1791,261 @@ export const stx: StxTestingDriver = {
 
   nativeBridge(): StxNativeBridgeTester {
     return new StxNativeBridgeTester()
+  },
+
+  async stream(responseOrTarget: Response | ApiTarget, pathname: string = '/'): Promise<StxStreamTestResult> {
+    let raw: Response
+    if (responseOrTarget instanceof Response) {
+      raw = responseOrTarget
+    }
+    else {
+      const res = await http(responseOrTarget).get(pathname)
+      return new StxStreamTestResult([res.text()])
+    }
+    const chunks: string[] = []
+    if (raw.body) {
+      const reader = raw.body.getReader()
+      const decoder = new TextDecoder()
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done)
+          break
+        chunks.push(decoder.decode(value, { stream: true }))
+      }
+      const tail = decoder.decode()
+      if (tail)
+        chunks.push(tail)
+    }
+    return new StxStreamTestResult(chunks)
+  },
+
+  assertIslands(html: string, options: { count?: number, directives?: readonly string[], zeroClientJs?: boolean } = {}): void {
+    const islandMatches = Array.from(html.matchAll(/(?:data-stx-island|client:(?:load|visible|idle|media)|<stx-island\b)/gi))
+    if (options.count !== undefined && islandMatches.length !== options.count)
+      throw new Error(`Expected ${options.count} STX island(s), found ${islandMatches.length}.`)
+    for (const dir of options.directives ?? []) {
+      if (!html.includes(dir))
+        throw new Error(`Expected STX island directive "${dir}" in rendered HTML.`)
+    }
+    if (options.zeroClientJs) {
+      const scripts = Array.from(html.matchAll(/<script\b[^>]*>[\s\S]*?<\/script>/gi))
+        .filter(m => !/type=["']application\/ld\+json["']/i.test(m[0]))
+      if (scripts.length > 0)
+        throw new Error(`Expected 0 client <script> tags on zero-JS static STX page, found ${scripts.length}.`)
+    }
+  },
+
+  assertSeo(html: string, expectations: StxSeoExpectations = { description: true }): void {
+    const titleMatch = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(html)
+    const title = titleMatch?.[1]?.trim() ?? ''
+    if (expectations.title !== undefined) {
+      const ok = expectations.title instanceof RegExp ? expectations.title.test(title) : title.includes(expectations.title)
+      if (!ok)
+        throw new Error(`SEO <title> "${title}" did not match ${String(expectations.title)}.`)
+    }
+    if (expectations.maxTitleLength !== undefined && title.length > expectations.maxTitleLength)
+      throw new Error(`SEO <title> length (${title.length}) exceeded max ${expectations.maxTitleLength}.`)
+
+    const getMeta = (attrName: 'name' | 'property', val: string): string | null => {
+      const re1 = new RegExp(`<meta\\b[^>]*${attrName}=["']${val}["'][^>]*content=["']([^"']*)["'][^>]*>`, 'i')
+      const re2 = new RegExp(`<meta\\b[^>]*content=["']([^"']*)["'][^>]*${attrName}=["']${val}["'][^>]*>`, 'i')
+      return re1.exec(html)?.[1] ?? re2.exec(html)?.[1] ?? null
+    }
+
+    const checkRule = (label: string, actual: string | null, rule?: boolean | string | RegExp): void => {
+      if (rule === undefined || rule === false)
+        return
+      if (!actual)
+        throw new Error(`SEO check failed: missing ${label}.`)
+      if (rule instanceof RegExp && !rule.test(actual))
+        throw new Error(`SEO ${label} "${actual}" did not match ${rule}.`)
+      if (typeof rule === 'string' && !actual.includes(rule))
+        throw new Error(`SEO ${label} "${actual}" did not include "${rule}".`)
+    }
+
+    checkRule('meta[name="description"]', getMeta('name', 'description'), expectations.description)
+    checkRule('meta[property="og:title"]', getMeta('property', 'og:title'), expectations.ogTitle)
+    checkRule('meta[property="og:image"]', getMeta('property', 'og:image'), expectations.ogImage)
+    checkRule('meta[name="twitter:card"]', getMeta('name', 'twitter:card'), expectations.twitterCard)
+
+    if (expectations.canonical) {
+      let canon: string | null = null
+      for (const linkMatch of html.matchAll(/<link\b[^>]+>/gi)) {
+        const tag = linkMatch[0]
+        if (/\brel=["']canonical["']/i.test(tag)) {
+          canon = /\bhref=["']([^"']+)["']/i.exec(tag)?.[1] ?? null
+          if (canon)
+            break
+        }
+      }
+      checkRule('link[rel="canonical"]', canon, expectations.canonical)
+    }
+
+    if (expectations.requireJsonLd) {
+      const ldMatch = /<script\b[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/i.exec(html)
+      if (!ldMatch)
+        throw new Error('SEO check failed: missing <script type="application/ld+json"> structured data.')
+      try {
+        JSON.parse(ldMatch[1])
+      }
+      catch (err) {
+        throw new Error(`SEO check failed: invalid JSON-LD payload (${String(err)}).`)
+      }
+    }
+  },
+
+  assertPwaValid(distDir: string, options: { manifestFile?: string, swFile?: string } = {}): void {
+    const abs = path.resolve(distDir)
+    const manifestName = options.manifestFile
+      ?? (fs.existsSync(path.join(abs, 'manifest.webmanifest')) ? 'manifest.webmanifest' : 'manifest.json')
+    const manifestPath = path.join(abs, manifestName)
+    if (!fs.existsSync(manifestPath))
+      throw new Error(`PWA manifest not found at ${manifestPath}`)
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+      name?: string
+      start_url?: string
+      display?: string
+      icons?: Array<{ src?: string, sizes?: string }>
+    }
+    if (!manifest.name)
+      throw new Error('PWA manifest missing required "name" field.')
+    if (!manifest.start_url)
+      throw new Error('PWA manifest missing required "start_url" field.')
+    if (!Array.isArray(manifest.icons) || manifest.icons.length === 0)
+      throw new Error('PWA manifest must declare at least one icon.')
+    for (const icon of manifest.icons) {
+      if (!icon.src)
+        continue
+      const iconPath = path.join(abs, icon.src.replace(/^\//, ''))
+      if (!fs.existsSync(iconPath))
+        throw new Error(`PWA manifest references missing icon file: ${icon.src}`)
+    }
+    if (options.swFile) {
+      const swPath = path.join(abs, options.swFile)
+      if (!fs.existsSync(swPath))
+        throw new Error(`PWA service worker not found at ${swPath}`)
+    }
+  },
+
+  lintTemplate(templateOrPath: string, options: { forbidRawHtml?: boolean } = {}): StxTemplateLintIssue[] {
+    const content = resolveTemplateInput(templateOrPath)
+    const issues: StxTemplateLintIssue[] = []
+
+    const countRe = (re: RegExp): number => Array.from(content.matchAll(re)).length
+    const ifOpen = countRe(/@if\s*\(/g)
+    const ifClose = countRe(/@endif\b/g)
+    if (ifOpen !== ifClose)
+      issues.push({ rule: 'balanced-if', message: `Unbalanced @if (${ifOpen}) / @endif (${ifClose}) directives.` })
+
+    const eachOpen = countRe(/@foreach\s*\(/g)
+    const eachClose = countRe(/@endforeach\b/g)
+    if (eachOpen !== eachClose)
+      issues.push({ rule: 'balanced-foreach', message: `Unbalanced @foreach (${eachOpen}) / @endforeach (${eachClose}) directives.` })
+
+    const ids = new Map<string, number>()
+    for (const m of content.matchAll(/\bid=["']([^"']+)["']/g)) {
+      const id = m[1]
+      ids.set(id, (ids.get(id) ?? 0) + 1)
+    }
+    for (const [id, count] of ids.entries()) {
+      if (count > 1)
+        issues.push({ rule: 'duplicate-id', message: `Duplicate HTML id="${id}" found ${count} times.` })
+    }
+
+    if (options.forbidRawHtml && /\{!![\s\S]*?!!\}/.test(content))
+      issues.push({ rule: 'no-raw-html', message: 'Unescaped `{!! ... !!}` interpolation detected.' })
+
+    return issues
+  },
+
+  form(target: ApiTarget, pathname: string): StxFormTester {
+    return new StxFormTester(target, pathname)
+  },
+
+  assertStaticSite(distDir: string): { htmlFiles: number, linksChecked: number } {
+    const abs = path.resolve(distDir)
+    if (!fs.existsSync(abs))
+      throw new Error(`SSG output directory not found: ${abs}`)
+    const htmlFiles = collectFilesRecursive(abs).filter(f => f.endsWith('.html'))
+    const broken: string[] = []
+    let linksChecked = 0
+
+    const resolveStaticPath = (ref: string, fromFile: string): boolean => {
+      if (/^(?:https?:|mailto:|tel:|#|data:|javascript:)/i.test(ref))
+        return true
+      const clean = ref.split('#')[0].split('?')[0]
+      if (!clean)
+        return true
+      const base = clean.startsWith('/') ? path.join(abs, clean.slice(1)) : path.resolve(path.dirname(fromFile), clean)
+      return fs.existsSync(base) || fs.existsSync(`${base}.html`) || fs.existsSync(path.join(base, 'index.html'))
+    }
+
+    for (const file of htmlFiles) {
+      const html = fs.readFileSync(file, 'utf8')
+      for (const m of html.matchAll(/(?:href|src)=["']([^"']+)["']/gi)) {
+        linksChecked++
+        if (!resolveStaticPath(m[1], file))
+          broken.push(`${path.relative(abs, file)} -> ${m[1]}`)
+      }
+    }
+
+    if (broken.length > 0)
+      throw new Error(`Static site check found ${broken.length} broken internal link(s)/asset(s):\n  - ${broken.join('\n  - ')}`)
+
+    return { htmlFiles: htmlFiles.length, linksChecked }
+  },
+
+  assertThemeTokens(css: string, requiredTokens: readonly string[]): void {
+    const missing = requiredTokens.filter((token) => {
+      const normalized = token.startsWith('--') ? token : `--${token}`
+      return !css.includes(`${normalized}:`)
+    })
+    if (missing.length > 0)
+      throw new Error(`Missing required STX theme CSS token(s): ${missing.join(', ')}`)
+  },
+
+  assertScopedStylesNoLeak(css: string, scopeAttr: string): void {
+    const noComments = css.replace(/\/\*[\s\S]*?\*\//g, '')
+    let cleaned = ''
+    let idx = 0
+    while (idx < noComments.length) {
+      if (noComments.startsWith('@keyframes', idx)) {
+        const open = noComments.indexOf('{', idx)
+        if (open !== -1) {
+          let depth = 1
+          let pos = open + 1
+          while (pos < noComments.length && depth > 0) {
+            if (noComments[pos] === '{')
+              depth++
+            else if (noComments[pos] === '}')
+              depth--
+            pos++
+          }
+          idx = pos
+          continue
+        }
+      }
+      cleaned += noComments[idx++]
+    }
+    const ruleRe = /([^{}@]+)\{/g
+    const leaked: string[] = []
+    let m: RegExpExecArray | null
+    while ((m = ruleRe.exec(cleaned)) !== null) {
+      const selector = m[1].trim()
+      if (!selector || selector.startsWith('@') || selector === ':root' || selector === 'from' || selector === 'to' || /^\d+%$/.test(selector))
+        continue
+      if (!selector.includes(scopeAttr))
+        leaked.push(selector)
+    }
+    if (leaked.length > 0)
+      throw new Error(`Scoped CSS leaked unscoped selector(s) missing "${scopeAttr}": ${leaked.join(', ')}`)
+  },
+
+  store<T extends Record<string, unknown>>(initialState: T): StxStoreTester<T> {
+    return new StxStoreTester(initialState)
+  },
+
+  async testComposer<Ctx, Out>(composer: (ctx: Ctx) => Out | Promise<Out>, context: Ctx): Promise<Out> {
+    return await composer(context)
   },
 }
