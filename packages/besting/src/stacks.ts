@@ -278,7 +278,15 @@ export const stx = {
     const abs = path.resolve(screenPath)
     if (!fs.existsSync(abs))
       throw new Error(`STX screen file not found: ${abs}`)
-    const nativeSpecifier = options.compilerModule ?? '@stacksjs/stx/native'
+    const nativeSpecifier = options.compilerModule
+      ?? (() => {
+        try {
+          return Bun.resolveSync('@stacksjs/stx/native', process.cwd())
+        }
+        catch {
+          return '@stacksjs/stx/native'
+        }
+      })()
     const nativeMod = await import(nativeSpecifier) as {
       compileScreenFile: (file: string, opts?: Record<string, unknown>) => Promise<{ document?: unknown, diagnostics?: Array<{ level?: string, message?: string, file?: string }> }>
     }
