@@ -1,212 +1,53 @@
 ---
 title: Browser Testing
-description: Full browser testing using Chrome DevTools Protocol.
+description: Pure-Bun Chrome DevTools Protocol testing with warm browser pools, Dusk-style PageChain, Fetch interception, and RGBA pixel diffs.
 ---
-```
 
-## File Uploads
+# Browser Testing (`besting/browser`)
+
+Drive real headless Chrome/Chromium directly over CDP without Playwright or Puppeteer overhead.
+
+## Warm Browser Pool & Single-`await` Dusk `PageChain`
 
 ```ts
+import { test } from 'besting'
+import { browser } from 'besting/browser'
 
-import { browse, test } from 'besting'
+test('reuses a warm browser pool with isolated contexts', async () => {
+  await using pool = browser.pool({ headless: true })
 
-test('upload files', async () => {
-  await browse(async (page) => {
-    await page.goto('https://example.com/upload')
+  await pool.withPage(async (page) => {
+    await page.chain()
+      .visit('http://127.0.0.1:3000/login')
+      .fillLabel('Email', 'ada@stacksjs.org')
+      .fillLabel('Password', 'secret')
+      .clickRole('button', { name: 'Sign in' })
+      .assertSee('Welcome back')
+      .assertNoConsoleErrors()
+      .assertAccessible()
 
-    // Upload single file
-    await page.uploadFile('input[type="file"]', '/path/to/file.pdf')
-
-    // Upload multiple files
-    await page.uploadFile(
-      'input[type="file"][multiple]',
-      '/path/to/file1.jpg',
-      '/path/to/file2.jpg'
-    )
-
-    await page.click('button[type="submit"]')
+    await page.waitForLoadState('networkidle')
+    await page.assertNonBlankScreenshot()
   })
 })
-
 ```
 
-## Console Log Capture
+## Network Interception, Emulation & Visual Snapshots
 
 ```ts
+import { browse } from 'besting/browser'
 
-import { browse, test } from 'besting'
-
-test('capture console logs', async () => {
+test('intercepts requests and compares RGBA visual snapshots', async () => {
   await browse(async (page) => {
-    // Start capturing console logs
-    await page.startConsoleCapture()
+    await page.route('**/api/users', route => route.fulfill({ json: [{ id: 1, name: 'Ada' }] }))
+    await page.emulateReducedMotion('reduce')
+    await page.setTimezone('America/Los_Angeles')
+    await page.goto('http://127.0.0.1:3000/')
 
-    await page.goto('https://example.com')
-
-    // Execute JavaScript that logs to console
-    await page.evaluate(() => {
-      console.log('Hello from the browser!')
-      console.error('An error occurred')
-    })
-
-    // Get captured logs
-    const logs = page.getConsoleLogs()
-    // [
-    //   { type: 'log', message: 'Hello!', timestamp: ... },
-    //   { type: 'error', message: 'An error', timestamp: ... }
-    // ]
-
-    // Clear logs
-    page.clearConsoleLogs()
-  })
-})
-
-```
-
-## PDF Generation
-
-```ts
-
-import { browse, test } from 'besting'
-
-test('generate PDF', async () => {
-  await browse(async (page) => {
-    await page.goto('https://example.com')
-
-    // Generate PDF with options
-    await page.pdf({
-      path: 'page.pdf',
-      format: 'A4',
-      printBackground: true,
-      landscape: true,
-      scale: 0.8,
-      marginTop: 10,
-      marginBottom: 10,
-      marginLeft: 10,
-      marginRight: 10
+    await page.assertScreenshot('dashboard', {
+      threshold: 0.01,
+      maskRects: [[0, 0, 120, 32]],
     })
   })
 })
-
 ```
-
-## Network Control
-
-```ts
-
-import { browse, test } from 'besting'
-
-test('network control', async () => {
-  await browse(async (page) => {
-    // Set offline mode
-    await page.setOffline(true)
-    // page.goto will fail
-
-    await page.setOffline(false)
-
-    // Throttle network
-    await page.setNetworkThrottle('slow3G')
-    await page.goto('https://example.com')
-
-    // Fast 3G
-    await page.setNetworkThrottle('fast3G')
-
-    // No throttling
-    await page.setNetworkThrottle('none')
-
-    // Intercept requests
-    await page.interceptRequest('*.jpg', (request) => {
-      console.log('Image request intercepted:', request.url)
-    })
-  })
-})
-
-```
-
-## Mobile Emulation
-
-```ts
-
-import { browse, test } from 'besting'
-
-test('mobile emulation', async () => {
-  await browse(async (page) => {
-    // Emulate different devices
-    await page.emulateDevice('iPhone')
-    await page.goto('https://example.com')
-
-    await page.emulateDevice('iPad')
-    await page.emulateDevice('Pixel')
-    await page.emulateDevice('Galaxy')
-
-    // Custom user agent
-    await page.setUserAgent('Mozilla/5.0 (Custom) ...')
-
-    // Set geolocation
-    await page.setGeolocation(37.7749, -122.4194) // San Francisco
-
-    // Enable touch emulation
-    await page.setTouchEmulation(true)
-  })
-})
-
-```
-
-## Multiple Windows
-
-```ts
-
-import { browser, test } from 'besting'
-
-test('work with multiple pages', async () => {
-  const br = browser()
-
-  try {
-    await br.launch()
-
-    // Create multiple pages
-    const page1 = await br.newPage()
-    const page2 = await br.newPage()
-
-    // Navigate independently
-    await page1.goto('https://example.com')
-    await page2.goto('https://httpbin.org')
-
-    // Interact with each page
-    await page1.assertSee('Example Domain')
-    await page2.assertSee('httpbin')
-  }
-  finally {
-    await br.close()
-  }
-})
-
-```
-
-## When to Use Browser vs Virtual DOM
-
-| Use Case | Recommended |
-|----------|-------------|
-| Unit testing components | Virtual DOM |
-| Fast integration tests | Virtual DOM |
-| Testing rendering behavior | Virtual DOM |
-| Testing real network requests | Browser |
-| Testing browser-specific APIs | Browser |
-| End-to-end testing | Browser |
-| Visual regression testing | Browser |
-| Performance testing | Browser |
-
-## Virtual DOM Benefits
-
-- **Lightning fast** - No browser overhead
-- **Zero setup** - No downloads required
-- **Pure Bun** - No external dependencies
-- **Faster than happy-dom** - Optimized performance
-
-For most testing scenarios, the virtual DOM is recommended. Use real browser testing only when you need browser-specific features.
-
-## Related
-
-- [Getting Started](./getting-started.md) - Installation and setup
-- [DOM Testing](./dom-testing.md) - Virtual DOM testing
-- [Assertions](./assertions.md) - Assertion reference

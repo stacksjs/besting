@@ -56,6 +56,10 @@
       "types": "./dist/cache.d.ts",
       "import": "./dist/src/cache.js"
     },
+    "./chrome": {
+      "types": "./dist/chrome.d.ts",
+      "import": "./dist/src/chrome.js"
+    },
     "./command": {
       "types": "./dist/command.d.ts",
       "import": "./dist/src/command.js"
@@ -80,9 +84,17 @@
       "types": "./dist/database.d.ts",
       "import": "./dist/src/database.js"
     },
+    "./diff": {
+      "types": "./dist/diff.d.ts",
+      "import": "./dist/src/diff.js"
+    },
     "./dom": {
       "types": "./dist/dom.d.ts",
       "import": "./dist/src/dom.js"
+    },
+    "./evals": {
+      "types": "./dist/evals.d.ts",
+      "import": "./dist/src/evals.js"
     },
     "./event": {
       "types": "./dist/event.d.ts",
@@ -96,13 +108,41 @@
       "types": "./dist/faults.d.ts",
       "import": "./dist/src/faults.js"
     },
+    "./graph": {
+      "types": "./dist/graph.d.ts",
+      "import": "./dist/src/graph.js"
+    },
+    "./html-report": {
+      "types": "./dist/html-report.d.ts",
+      "import": "./dist/src/html-report.js"
+    },
     "./isolated": {
       "types": "./dist/isolated.d.ts",
       "import": "./dist/src/isolated.js"
     },
+    "./lighthouse": {
+      "types": "./dist/lighthouse.d.ts",
+      "import": "./dist/src/lighthouse.js"
+    },
+    "./mocks": {
+      "types": "./dist/mocks.d.ts",
+      "import": "./dist/src/mocks.js"
+    },
+    "./mutate": {
+      "types": "./dist/mutate.d.ts",
+      "import": "./dist/src/mutate.js"
+    },
+    "./png": {
+      "types": "./dist/png.d.ts",
+      "import": "./dist/src/png.js"
+    },
     "./prop": {
       "types": "./dist/prop.d.ts",
       "import": "./dist/src/prop.js"
+    },
+    "./service": {
+      "types": "./dist/service.d.ts",
+      "import": "./dist/src/service.js"
     },
     "./snapshots": {
       "types": "./dist/snapshots.d.ts",
@@ -127,6 +167,10 @@
     "./url": {
       "types": "./dist/url.d.ts",
       "import": "./dist/src/url.js"
+    },
+    "./webhooks": {
+      "types": "./dist/webhooks.d.ts",
+      "import": "./dist/src/webhooks.js"
     },
     "./*": {
       "import": "./dist/*"

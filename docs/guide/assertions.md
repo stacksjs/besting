@@ -1,108 +1,66 @@
 ---
 title: Assertions
-description: Complete reference for besting assertions and matchers.
+description: Complete reference for besting's chainable assertions, soft assertions, polling, and compile-time types.
 ---
-  expect(throwError).toThrow('Something went wrong')
-  expect(throwError).toThrow(/wrong/)
-  expect(throwError).toThrow(Error)
-})
 
-```
+# Assertions
 
-## Async Assertions
+Besting provides 55+ Pest-inspired chainable matchers with `.and` negation resets, colorized inline diffs, 3-line source code frames, `expect.soft()`, `expect.poll()`, Standard Schema v1 validation, and zero-dep `expectTypeOf<T>()`.
+
+## Chainable Matchers
 
 ```ts
+import { expect, test } from 'besting'
 
-test('async assertions', async () => {
-  const fetchData = async () => ({ data: 'value' })
-
-  await expect(fetchData()).resolves.toEqual({ data: 'value' })
+test('fluent chains with .and and .not', () => {
+  expect('hello-world')
+    .toBeString()
+    .and.toBeSlug()
+    .and.toStartWith('hello')
+    .and.toEndWith('world')
+    .and.not.toBeEmpty()
+    .and.toHaveLength(11)
 })
-
-test('async rejection', async () => {
-  const failingFetch = async () => {
-    throw new Error('Network error')
-  }
-
-  await expect(failingFetch()).rejects.toThrow('Network error')
-})
-
 ```
 
-## Custom Validators
-
-Use `toPass` for custom validation:
+## Async & Polling Assertions
 
 ```ts
+test('async and polling assertions', async () => {
+  await expect(Promise.resolve({ ok: true })).resolves.toEqual({ ok: true })
+  await expect(Promise.reject(new Error('boom'))).rejects.toThrow(/boom/)
 
-test('custom validation', () => {
-  const isEven = (n: number) => n % 2 === 0
-
-  expect(4).toPass(isEven)
-  expect(4).toPass(isEven, 'Expected an even number')
+  let ready = false
+  setTimeout(() => { ready = true }, 20)
+  await expect.poll(() => ready, { timeout: 1000 }).toBe(true)
 })
-
 ```
 
-## Negation
-
-Use `.not` to negate any assertion:
+## Soft Assertions & Custom Matchers
 
 ```ts
+import { expect, test } from 'besting'
 
-test('negation', () => {
-  expect(1).not.toBe(2)
-  expect('hello').not.toContain('world')
-  expect([1, 2, 3]).not.toBeEmpty()
-  expect({ a: 1 }).not.toHaveProperty('b')
+expect.extend({
+  toBeEven(received: unknown) {
+    const pass = typeof received === 'number' && received % 2 === 0
+    return { pass, message: () => `Expected ${String(received)} to be even` }
+  },
 })
 
+test('soft assertions collect all failures', () => {
+  expect.soft(2).toBe(2)
+  expect.soft('ada@stacksjs.org').toBeEmail()
+})
 ```
 
-## Test Groups
-
-Group multiple assertions on the same value:
+## Compile-Time Type Assertions (`expectTypeOf`)
 
 ```ts
+import { expectTypeOf, test } from 'besting'
 
-import { testGroup } from 'besting'
-
-testGroup('Hello World', (str) => {
-  str.toContain('Hello')
-    .toContain('World')
-    .toStartWith('Hello')
-    .toEndWith('World')
-    .not.toBeEmpty()
+test('checks TypeScript types statically', () => {
+  expectTypeOf((x: number) => String(x)).returns.toBeString()
+  expectTypeOf<{ id: number }>().toHaveProperty('id')
 })
-
 ```
-
-## Special Matchers
-
-Besting includes additional Pest-inspired matchers:
-
-| Matcher | Description |
-|---------|-------------|
-| `toStartWith(prefix)` | Assert string starts with prefix |
-| `toEndWith(suffix)` | Assert string ends with suffix |
-| `toBeEmpty()` | Assert string, array, or object is empty |
-| `toPass(validator, message?)` | Assert value passes custom validation |
-
-## Snapshot Testing
-
-Besting supports snapshot testing via Bun's built-in features:
-
-```ts
-
-test('snapshot', () => {
-  const user = { name: 'John', email: 'john@example.com' }
-  expect(user).toMatchSnapshot()
-})
-
-```
-
-## Related
-
-- [Getting Started](./getting-started.md) - Installation and setup
-- [DOM Testing](./dom-testing.md) - Virtual DOM testing
-- [API Testing](./api-testing.md) - HTTP endpoint testing

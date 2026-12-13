@@ -1,75 +1,25 @@
 # Configuration
 
-This is just an example of the besting docs.
-
-The Reverse Proxy can be configured using a `reverse-proxy.config.ts` _(or `reverse-proxy.config.js`)_ file and it will be automatically loaded when running the `reverse-proxy` command.
+Besting loads `besting.config.ts` (or `.js`/`.json` and `BESTING_*` env vars) via `bunfig` with built-in schema validation.
 
 ```ts
-// reverse-proxy.config.{ts,js}
-import type { ReverseProxyOptions } from '@stacksjs/rpx'
-import os from 'node:os'
-import path from 'node:path'
+import { defineConfig } from 'besting'
 
-const config: ReverseProxyOptions = {
-  /**
-
-   _ The from URL to proxy from.
-   _ Default: localhost:5173
-
-   */
-  from: 'localhost:5173',
-
-  /**
-
-   _ The to URL to proxy to.
-   _ Default: stacks.localhost
-
-   */
-  to: 'stacks.localhost',
-
-  /**
-
-   _ The HTTPS settings.
-   _ Default: true
-   _ If set to false, the proxy will use HTTP.
-   _ If set to true, the proxy will use HTTPS.
-   _ If set to an object, the proxy will use HTTPS with the provided settings.
-
-   _/
-  https: {
-    domain: 'stacks.localhost',
-    hostCertCN: 'stacks.localhost',
-    caCertPath: path.join(os.homedir(), '.stacks', 'ssl', `stacks.localhost.ca.crt`),
-    certPath: path.join(os.homedir(), '.stacks', 'ssl', `stacks.localhost.crt`),
-    keyPath: path.join(os.homedir(), '.stacks', 'ssl', `stacks.localhost.crt.key`),
-    altNameIPs: ['127.0.0.1'],
-    altNameURIs: ['localhost'],
-    organizationName: 'stacksjs.org',
-    countryName: 'US',
-    stateName: 'California',
-    localityName: 'Playa Vista',
-    commonName: 'stacks.localhost',
-    validityDays: 180,
-    verbose: false,
+export default defineConfig({
+  timeout: 10_000,
+  workers: 2,
+  retries: 0,
+  detectLeaks: false,
+  reporters: ['pretty'],
+  browser: {
+    engine: 'chromium',
+    headless: true,
+    captureOnFailure: true,
   },
-
-  /**
-
-   _ The verbose setting.
-   _ Default: false
-   _ If set to true, the proxy will log more information.
-
-   _/
-  verbose: false,
-}
-
-export default config
+  projects: [
+    { name: 'unit', include: ['test/**/*.test.ts'] },
+    { name: 'native', include: ['test/native/**/*.test.ts'], onlyOn: ['darwin'], workers: 1 },
+    { name: 'zig-core', include: [], runner: 'zig', cwd: 'packages/zig', jobs: 2 },
+  ],
+})
 ```
-
-Then run:
-
-```bash
-./rpx start
-```
-
-To learn more, head over to the [documentation](https://reverse-proxy.sh/).

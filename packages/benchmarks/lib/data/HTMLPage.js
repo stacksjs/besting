@@ -1,3 +1,4 @@
+/* eslint-disable max-statements-per-line */
 module.exports = `
 <!DOCTYPE html>
 <html lang="en">

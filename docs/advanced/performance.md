@@ -351,7 +351,7 @@ besting --profile
 
 Output:
 
-```
+```text
 Profile Results:
   Setup: 500ms
   Tests: 2000ms

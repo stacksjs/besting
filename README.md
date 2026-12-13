@@ -11,11 +11,11 @@ The fluent, Pest + Playwright + Laravel-inspired testing framework built for **B
 ## Highlights
 
 - **Extremely-Readable Pest-Style DSL** — chainable `.tags()`, `.timeout()`, `.retry()`, `.repeat()`, `.onlyOn()`, `.skipIf()`, `.fails()`, `.with(dataset)`, typed dependency-injected fixtures (`test.extend`), and `cartesian()` matrices.
-- **55+ Chainable Matchers + Compile-Time Types** — `.and` negation resets, `expect.soft()`, `expect.poll()`, `expect.extend()`, Standard Schema v1 (`toMatchSchema`), `.each()`, and zero-dep `expectTypeOf<T>()`.
-- **Full-Stack Testing Primitives** — `besting/http` (`AssertableJson`, OpenAPI, `http.fake`, CookieJar), `besting/db` (disposable SQLite, sub-ms binary snapshots, factories, N+1 query detector), `besting/auth` (gates, JWT, software WebAuthn passkeys), `besting/fakes` (events, cache, mail, queue, storage, notifications), `besting/time`, `besting/faults`, `besting/command`, `besting/isolated`, `besting/arch`, `besting/prop`, `besting/bench`, `besting/a11y`, `besting/snapshots`, and `besting/stress`.
-- **Browser & Virtual DOM 2.0** — Pure-Bun CDP browser testing (`getByRole`, `getByLabel`, `getByText`, `getByTestId`, `page.route()` via CDP `Fetch`, WCAG A/AA audits, visual screenshot diffs, failure evidence bundles) plus lightning-fast `VirtualPage` via `very-happy-dom`.
-- **First-Class Ecosystem Suites** — Dedicated `besting/stx` (reactive mount, hydration parity, signals, XSS/CSP checks, contracts, Native IR queries, stories), `besting/craft` (AppKit/native window & node handles, geometry checks, `window.craft` bridge mock, packaging hashes, mobile E2E reports), and `besting/stacks` (`stacks.boot`, in-process feature tests, Actions, WebSockets, cron scheduler, Buddy CLI).
-- **Bunfig-Powered Config & Real CLI** — `defineConfig()` in `besting.config.ts`, `besting test --isolated --workers 2 --shard 1/4 --reporter junit`, `besting types`, `besting stress`, `besting doctor`, and `besting init`.
+- **55+ Chainable Matchers, Colorized Diffs & Compile-Time Types** — `.and` negation resets, `expect.soft()`, `expect.poll()`, `expect.extend()`, Standard Schema v1 (`toMatchSchema`), `.each()`, inline string/object diffs with 3-line source code frames, and zero-dep `expectTypeOf<T>()`.
+- **Fake Timers, Scoped Mocks & Full-Stack Primitives** — deterministic `clock.useFakeTimers()`, disposable `mockEnv`/`mockConsole`/`mockFs`, `besting/http` (`AssertableJson`, SSE streaming, rate-limit `burst()`, security headers, OpenAPI, `http.fake`, CookieJar), `besting/db` (disposable SQLite + `Bun.sql` Postgres/MySQL, sub-ms snapshots, factories, N+1 detector), `besting/auth`, `besting/fakes`, `besting/faults`, `besting/command`, `besting/isolated`, `besting/arch` (including export contract snapshots), `besting/prop`, `besting/bench`, `besting/a11y`, `besting/snapshots` (pure-Bun RGBA PNG pixel diffing + masking + non-blank guard), and `besting/stress`.
+- **Browser & Virtual DOM 2.0** — Pure-Bun CDP browser testing (`getByRole`/`Label`/`Text`/`TestId`, `page.route()`, warm `browser.pool()`, Dusk-style single-`await` `page.chain()`, macOS `prepareMacChrome()` updater guard, `besting setup-browser --download`, WCAG A/AA audits, visual pixel diffs) plus sub-ms `VirtualPage` (`very-happy-dom`, inline `<script>` execution, Enter-key form submit).
+- **First-Class Ecosystem Suites** — Dedicated `besting/stx` (reactive mount, hydration parity, 40-composable `mockComposables()`, offline outbox, file router, bundle/Crosswind/server-import budgets, JSON-RPC native bridge, Native IR), `besting/craft` (AppKit/native handles, menu/tray/contextMenu/fileDrop, live `craft.ios`/`craft.android` drivers, dropped-tap detection, v1→v2→rollback update lifecycle, GPU frame budgets), and `besting/stacks` (`stacks.boot`, IPC `startService()`, Lighthouse audits, Stripe/GitHub/HMAC webhooks, AI/LLM evals, feature flags, i18n checks, Fake HQ, Actions, WebSockets, cron scheduler, Buddy CLI).
+- **Next-Gen Runner & DX** — `bunfig`-validated `besting.config.ts`, import-graph `--changed`, timing-balanced `--shard`, `--failed-first`, flake telemetry, `--detect-leaks`, built-in mutation testing (`besting mutate`), self-contained `--reporter=html`, IDE `--reporter=ndjson`, live `besting ui`, and `runner: 'zig'` projects.
 
 ## Installation
 
@@ -353,13 +353,19 @@ export default defineConfig({
 
 ```bash
 besting                                 # Run tests
+besting test --changed                  # Run only tests affected by git-changed files
 besting test --isolated --workers 2     # Isolated per-file process execution
-besting test --tag api --shard 1/4      # Filter by tag and shard across CI runners
-besting test --reporter junit           # Pretty, json, junit, or github-actions output
-besting test --watch --coverage -u      # Watch mode, coverage, and snapshot updates
+besting test --tag api --shard 1/4      # Duration-balanced sharding across CI runners
+besting test --failed-first --retries 2 # Re-run failures first & track flaky tests
+besting test --detect-leaks             # Warn or fail (--fail-on-leak) on RSS leaks
+besting test --reporter html            # Self-contained HTML report (.besting/report/index.html)
+besting test --reporter ndjson          # IDE-friendly NDJSON lifecycle stream
+besting mutate --changed --min-score 80 # Built-in mutation testing with surviving mutant report
+besting ui                              # Start live interactive Web Test Runner UI
 besting types                           # Run compile-time type tests
 besting stress http://127.0.0.1:3000    # HTTP load & latency test
-besting doctor                          # Inspect Bun, Chrome, STX, Craft, Stacks setup
+besting setup-browser --download        # Verify or download Chrome for Testing
+besting doctor                          # Inspect Bun, Chrome, stx, Craft, Stacks setup
 besting init                            # Generate besting.config.ts
 ```
 
@@ -367,7 +373,7 @@ besting init                            # Generate besting.config.ts
 
 Import only what you need for fast, zero-bloat startup:
 
-`besting` · `besting/http` · `besting/db` · `besting/auth` · `besting/fakes` · `besting/event` · `besting/cache` · `besting/cookie` · `besting/url` · `besting/time` · `besting/faults` · `besting/command` · `besting/isolated` · `besting/arch` · `besting/prop` · `besting/bench` · `besting/a11y` · `besting/snapshots` · `besting/stress` · `besting/dom` · `besting/browser` · `besting/stx` · `besting/craft` · `besting/stacks` · `besting/config`
+`besting` · `besting/http` · `besting/db` · `besting/auth` · `besting/fakes` · `besting/mocks` · `besting/event` · `besting/cache` · `besting/cookie` · `besting/url` · `besting/time` · `besting/faults` · `besting/command` · `besting/isolated` · `besting/arch` · `besting/prop` · `besting/bench` · `besting/a11y` · `besting/snapshots` · `besting/png` · `besting/diff` · `besting/stress` · `besting/dom` · `besting/browser` · `besting/chrome` · `besting/stx` · `besting/craft` · `besting/stacks` · `besting/service` · `besting/lighthouse` · `besting/webhooks` · `besting/evals` · `besting/graph` · `besting/mutate` · `besting/html-report` · `besting/config`
 
 ## License
 

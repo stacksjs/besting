@@ -1,206 +1,46 @@
 ---
 title: DOM Testing
-description: Virtual DOM testing with besting's zero-dependency DOM implementation.
+description: Sub-millisecond Virtual DOM testing powered by very-happy-dom with Playwright-style locators and inline script execution.
 ---
-    await page.waitForText('Thank you')
-    await page.assertSee('Your message has been sent')
-  })
-})
 
-```
+# DOM Testing (`besting/dom`)
 
-## Mouse Interactions
+`VirtualPage` runs in pure Bun via `very-happy-dom` with zero browser download and sub-millisecond execution.
+
+## Rendering, Forms & Locators
 
 ```ts
+import { test } from 'besting'
+import { createVirtualPage } from 'besting/dom'
 
-import { browse, test } from 'besting'
+test('interacts with forms, inline scripts, and accessibility audits', async () => {
+  await using page = createVirtualPage()
+  await page.setContent(`
+    <html lang="en">
+      <head><title>Search</title></head>
+      <body>
+        <main>
+          <h1>Search Docs</h1>
+          <form id="search-form">
+            <label for="q">Query</label>
+            <input id="q" type="text" />
+            <button type="submit">Go</button>
+          </form>
+          <p id="result"></p>
+        </main>
+        <script>
+          document.getElementById('search-form').addEventListener('submit', () => {
+            document.getElementById('result').textContent = 'Found: ' + document.getElementById('q').value
+          })
+        </script>
+      </body>
+    </html>
+  `, { url: 'http://localhost:3000/search', runScripts: true })
 
-test('mouse interactions', async () => {
-  await browse(async (page) => {
-    await page.goto('https://example.com')
-
-    // Hover over an element
-    await page.hover('.menu-item')
-
-    // Double click
-    await page.doubleClick('.selectable-text')
-
-    // Right click
-    await page.rightClick('.context-menu-trigger')
-
-    // Drag and drop
-    await page.drag('.draggable', '.drop-zone')
-  })
+  await page.getByLabel('Query').fill('besting')
+  await page.press('Enter', '#q')
+  await page.assertSeeIn('#result', 'Found: besting')
+  await page.assertNoRawTranslationKeys()
+  await page.assertAccessible()
 })
-
 ```
-
-## Scrolling
-
-```ts
-
-import { browse, test } from 'besting'
-
-test('scroll operations', async () => {
-  await browse(async (page) => {
-    await page.goto('https://example.com')
-
-    // Scroll to specific coordinates
-    await page.scrollTo(0, 500)
-
-    // Scroll to an element
-    await page.scrollToElement('#footer')
-
-    // Scroll to top
-    await page.scrollToTop()
-
-    // Scroll to bottom
-    await page.scrollToBottom()
-  })
-})
-
-```
-
-## Screenshots
-
-```ts
-
-import { browse, test } from 'besting'
-
-test('take screenshots', async () => {
-  await browse(async (page) => {
-    await page.goto('https://example.com')
-
-    // Take a regular screenshot
-    const screenshot = await page.screenshot()
-
-    // Save screenshot to file
-    await page.screenshot({ path: 'example.png' })
-
-    // Take full page screenshot
-    await page.screenshot({
-      path: 'full-page.png',
-      fullPage: true
-    })
-
-    // Take JPEG screenshot with quality
-    await page.screenshot({
-      path: 'example.jpg',
-      type: 'jpeg',
-      quality: 80
-    })
-  })
-})
-
-```
-
-## Storage Operations
-
-### Local Storage & Session Storage
-
-```ts
-
-import { browse, test } from 'besting'
-
-test('storage operations', async () => {
-  await browse(async (page) => {
-    await page.goto('https://example.com')
-
-    // Local Storage
-    await page.setLocalStorage('theme', 'dark')
-    const theme = await page.getLocalStorage('theme')
-    await page.removeLocalStorage('theme')
-    await page.clearLocalStorage()
-
-    // Session Storage
-    await page.setSessionStorage('tab', 'home')
-    const tab = await page.getSessionStorage('tab')
-    await page.removeSessionStorage('tab')
-    await page.clearSessionStorage()
-  })
-})
-
-```
-
-## Browser Configuration
-
-```ts
-
-import { browser, test } from 'besting'
-
-test('configure browser options', async () => {
-  const chromiumBrowser = browser({
-    browser: 'chromium',    // Browser type
-    headless: true,         // Run in headless mode
-    width: 1920,            // Viewport width
-    height: 1080,           // Viewport height
-    timeout: 30000,         // Default timeout in ms
-    devtools: false,        // Open DevTools
-  })
-
-  try {
-    await chromiumBrowser.launch()
-    const page = await chromiumBrowser.newPage()
-
-    // Change viewport size after launch
-    await page.setViewport(1024, 768)
-
-    await page.goto('https://example.com')
-  }
-  finally {
-    await chromiumBrowser.close()
-  }
-})
-
-```
-
-## Multiple Pages
-
-```ts
-
-import { browser, test } from 'besting'
-
-test('work with multiple pages', async () => {
-  const br = browser()
-
-  try {
-    await br.launch()
-
-    // Create multiple pages
-    const page1 = await br.newPage()
-    const page2 = await br.newPage()
-
-    // Navigate independently
-    await page1.goto('https://example.com')
-    await page2.goto('https://httpbin.org')
-
-    // Interact with each page
-    await page1.assertSee('Example Domain')
-    await page2.assertSee('httpbin')
-  }
-  finally {
-    await br.close()
-  }
-})
-
-```
-
-## Performance Benchmarks
-
-Running on Apple M3 Pro @ 3.5 GHz with Bun 1.2.24:
-
-| Operation | Performance |
-|-----------|------------|
-| `createDocument()` | ~120 ns/iter |
-| `createElement` | ~26 ns/iter |
-| `querySelector by ID` | ~10 ns/iter |
-| `querySelector by class` | ~11 ns/iter |
-| `parse small HTML` | ~450 ns/iter |
-| `parse medium HTML` | ~3.2 us/iter |
-| `appendChild (1000x)` | ~43 us/iter |
-
-## Related
-
-- [Getting Started](./getting-started.md) - Installation and setup
-- [Browser Testing](./browser-testing.md) - Full browser testing with CDP
-- [Assertions](./assertions.md) - Assertion reference

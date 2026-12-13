@@ -1,159 +1,60 @@
 ---
 title: API Testing
-description: Laravel-inspired API testing utilities for HTTP endpoints.
+description: Laravel-inspired HTTP/API testing with AssertableJson, SSE streaming, rate-limit bursts, security headers, and http.fake().
 ---
 
-  const assertion = await assertResponse(response)
+# API Testing (`besting/http`)
 
-  // Assert on the entire JSON structure
-  await assertion.assertJson({
-    id: 1,
-    name: 'John Doe',
-    email: 'john@example.com'
-  })
+Test both in-process `fetch` handlers (`http(app.fetch)`) and live URLs (`http('http://127.0.0.1:3000')`) with fluent synchronous assertions.
+
+## Fluent JSON & OpenAPI Assertions
+
+```ts
+import { test } from 'besting'
+import { http } from 'besting/http'
+
+test('creates a post and validates JSON + security headers', async () => {
+  const res = await http(app.fetch)
+    .as({ id: 1, role: 'admin' })
+    .post('/api/posts', { title: 'Hello Besting' })
+
+  res
+    .assertCreated()
+    .assertSecurityHeaders({ xContentTypeOptions: 'nosniff', xFrameOptions: 'DENY' })
+    .assertJson(json => json
+      .has('data', post => post
+        .where('title', 'Hello Besting')
+        .whereType('id', 'integer')
+        .etc(),
+      ),
+    )
 })
+```
+
+## Server-Sent Events (SSE) & Rate-Limit Bursts
 
 ```ts
+test('streams SSE events and verifies rate limiting', async () => {
+  await using stream = await http(app.fetch).sse('/api/events')
+  await stream.assertNextEvent('connected')
+  await stream.assertNextEvent('chunk', (d: { text: string }) => d.text.includes('Hello'))
+  await stream.assertClosesCleanly()
 
-## Response Assertions
-
-### Status Assertions
-
-```ts
-
-import { assertResponse, test } from 'besting'
-
-test('status assertions', async () => {
-  const response = await api('https://api.example.com').get('/users')
-  const assertion = await assertResponse(response)
-
-  // Success statuses
-  await assertion.assertOk()          // 200
-  await assertion.assertStatus(200)   // specific status
-
-  // Other common assertions
-  // await assertion.assertCreated()   // 201
-  // await assertion.assertNoContent() // 204
-  // await assertion.assertNotFound()  // 404
+  const burst = await http(app.fetch).burst('/api/login', 6, { method: 'POST' })
+  burst.assertRateLimitedAfter(3).assertHasRetryAfter()
 })
+```
+
+## Outbound HTTP Faking (`http.fake()`)
 
 ```ts
+test('intercepts outbound fetch requests with sequences', async () => {
+  using net = http.fake({
+    'https://api.stripe.com/*': http.sequence().pushStatus(503).push({ id: 'ch_1' }, 200),
+  }).preventStrayRequests()
 
-### Header Assertions
-
-```ts
-
-test('header assertions', async () => {
-  const response = await api('https://api.example.com').get('/users')
-  const assertion = await assertResponse(response)
-
-  // Assert header exists
-  await assertion.assertHeader('content-type')
-
-  // Assert header value
-  await assertion.assertHeader('content-type', 'application/json')
+  await fetch('https://api.stripe.com/v1/charges')
+  await fetch('https://api.stripe.com/v1/charges')
+  net.assertSentCount(2)
 })
-
-```ts
-
-## Request Configuration
-
-### Custom Headers
-
-```ts
-
-test('custom headers', async () => {
-  const response = await api('https://api.example.com')
-    .withHeaders({
-      'X-Custom-Header': 'Value',
-      'Accept-Language': 'en-US'
-    })
-    .get('/endpoint')
-})
-
-```ts
-
-### Timeout
-
-```ts
-
-test('with timeout', async () => {
-  const response = await api('https://api.example.com')
-    .withTimeout(5000) // 5 seconds
-    .get('/slow-endpoint')
-})
-
-```ts
-
-### JSON Content Type
-
-```ts
-
-test('ensure JSON content type', async () => {
-  const response = await api('https://api.example.com')
-    .withJson()
-    .post('/users', { name: 'John' })
-})
-
-```ts
-
-## Complete Example
-
-```ts
-
-import { api, assertResponse, describe, test } from 'besting'
-
-describe('User API', () => {
-  const baseUrl = 'https://api.example.com'
-  let authToken: string
-
-  test('login', async () => {
-    const response = await api(baseUrl)
-      .post('/auth/login', {
-        email: 'user@example.com',
-        password: 'password'
-      })
-
-    const assertion = await assertResponse(response)
-    await assertion.assertOk()
-
-    const data = await response.json()
-    authToken = data.token
-    expect(authToken).toBeDefined()
-  })
-
-  test('get user profile', async () => {
-    const response = await api(baseUrl)
-      .withToken(authToken)
-      .get('/profile')
-
-    const assertion = await assertResponse(response)
-    await assertion.assertOk()
-    await assertion.assertJsonPath('email', 'user@example.com')
-  })
-
-  test('update user profile', async () => {
-    const response = await api(baseUrl)
-      .withToken(authToken)
-      .put('/profile', { name: 'Updated Name' })
-
-    const assertion = await assertResponse(response)
-    await assertion.assertOk()
-  })
-
-  test('unauthorized access', async () => {
-    const response = await api(baseUrl)
-      .get('/profile')
-
-    const assertion = await assertResponse(response)
-    await assertion.assertStatus(401)
-  })
-})
-
-```ts
-
-## Related
-
-- [Getting Started](./getting-started.md) - Installation and setup
-- [Database Testing](./database-testing.md) - Database testing utilities
-- [Assertions](./assertions.md) - Assertion reference
+```

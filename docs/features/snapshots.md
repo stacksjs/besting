@@ -232,7 +232,7 @@ it('matches specific element', () => {
 
 When a snapshot doesn't match, besting shows:
 
-```
+```diff
 Snapshot name: `component renders correctly 1`
 
 - Snapshot
