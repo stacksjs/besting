@@ -40,6 +40,10 @@
       "types": "./dist/arch.d.ts",
       "import": "./dist/src/arch.js"
     },
+    "./audit": {
+      "types": "./dist/audit.d.ts",
+      "import": "./dist/src/audit.js"
+    },
     "./auth": {
       "types": "./dist/auth.d.ts",
       "import": "./dist/src/auth.js"
@@ -68,9 +72,17 @@
       "types": "./dist/config.d.ts",
       "import": "./dist/src/config.js"
     },
+    "./contracts": {
+      "types": "./dist/contracts.d.ts",
+      "import": "./dist/src/contracts.js"
+    },
     "./cookie": {
       "types": "./dist/cookie.d.ts",
       "import": "./dist/src/cookie.js"
+    },
+    "./coverage": {
+      "types": "./dist/coverage.d.ts",
+      "import": "./dist/src/coverage.js"
     },
     "./craft": {
       "types": "./dist/craft.d.ts",
@@ -92,6 +104,10 @@
       "types": "./dist/dom.d.ts",
       "import": "./dist/src/dom.js"
     },
+    "./dynamodb": {
+      "types": "./dist/dynamodb.d.ts",
+      "import": "./dist/src/dynamodb.js"
+    },
     "./evals": {
       "types": "./dist/evals.d.ts",
       "import": "./dist/src/evals.js"
@@ -99,6 +115,10 @@
     "./event": {
       "types": "./dist/event.d.ts",
       "import": "./dist/src/event.js"
+    },
+    "./faker": {
+      "types": "./dist/faker.d.ts",
+      "import": "./dist/src/faker.js"
     },
     "./fakes": {
       "types": "./dist/fakes.d.ts",
@@ -124,6 +144,10 @@
       "types": "./dist/lighthouse.d.ts",
       "import": "./dist/src/lighthouse.js"
     },
+    "./mcp": {
+      "types": "./dist/mcp.d.ts",
+      "import": "./dist/src/mcp.js"
+    },
     "./mocks": {
       "types": "./dist/mocks.d.ts",
       "import": "./dist/src/mocks.js"
@@ -136,9 +160,17 @@
       "types": "./dist/png.d.ts",
       "import": "./dist/src/png.js"
     },
+    "./presets": {
+      "types": "./dist/presets.d.ts",
+      "import": "./dist/src/presets.js"
+    },
     "./prop": {
       "types": "./dist/prop.d.ts",
       "import": "./dist/src/prop.js"
+    },
+    "./security": {
+      "types": "./dist/security.d.ts",
+      "import": "./dist/src/security.js"
     },
     "./service": {
       "types": "./dist/service.d.ts",
