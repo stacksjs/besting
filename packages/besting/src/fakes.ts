@@ -5,6 +5,7 @@
  * fakes with expressive assertions and automatic `afterEach` cleanup.
  */
 import { afterEach } from 'bun:test'
+import { registerTestCleanup } from './process'
 
 // =============================================================================
 // Mail Fake
@@ -114,6 +115,36 @@ export class FakeMailer implements Disposable {
     return this.assertSentCount(0)
   }
 
+  assertNoUnrenderedVariables(): this {
+    for (const m of this.sentMessages) {
+      const combined = `${m.subject} ${m.html ?? ''} ${m.text ?? ''}`
+      const hit = /\{\{[^}]+\}\}/.exec(combined)
+      if (hit)
+        throw new Error(`Unrendered template variable "${hit[0]}" found in sent email "${m.subject}".`)
+    }
+    return this
+  }
+
+  assertAllImagesHaveAlt(): this {
+    for (const m of this.sentMessages) {
+      if (!m.html)
+        continue
+      for (const img of m.html.matchAll(/<img\b[^>]*>/gi)) {
+        if (!/\balt=["'][^"']*["']/i.test(img[0]))
+          throw new Error(`Image missing alt attribute in sent email "${m.subject}": ${img[0]}`)
+      }
+    }
+    return this
+  }
+
+  assertHasPlainTextAlternative(): this {
+    for (const m of this.sentMessages) {
+      if (m.html && (!m.text || !m.text.trim()))
+        throw new Error(`HTML email "${m.subject}" is missing a plain-text alternative body.`)
+    }
+    return this
+  }
+
   clear(): this {
     this.sentMessages.length = 0
     return this
@@ -140,6 +171,7 @@ export class FakeQueue implements Disposable {
   private readonly jobs: DispatchedJobRecord[] = []
   private readonly chains: string[][] = []
   private readonly batches: string[][] = []
+  private readonly dlq: Array<{ job: string, payload?: unknown, reason: string, failedAt: number }> = []
 
   push<T = unknown>(
     job: string | (new (...args: any[]) => unknown),
@@ -233,10 +265,34 @@ export class FakeQueue implements Disposable {
     return this
   }
 
+  moveToDeadLetter(job: string | (new (...args: any[]) => unknown), reason: string, payload?: unknown): this {
+    const name = typeof job === 'string' ? job : job.name
+    this.dlq.push({ job: name, payload, reason, failedAt: Date.now() })
+    return this
+  }
+
+  deadLetters(): Array<{ job: string, payload?: unknown, reason: string, failedAt: number }> {
+    return [...this.dlq]
+  }
+
+  assertMovedToDeadLetter(job: string | (new (...args: any[]) => unknown), reasonMatch?: string | RegExp): this {
+    const name = typeof job === 'string' ? job : job.name
+    const matching = this.dlq.filter(d => d.job === name)
+    if (matching.length === 0)
+      throw new Error(`Expected job "${name}" to be moved to Dead-Letter Queue.`)
+    if (reasonMatch !== undefined) {
+      const ok = matching.some(d => (reasonMatch instanceof RegExp ? reasonMatch.test(d.reason) : d.reason.includes(reasonMatch)))
+      if (!ok)
+        throw new Error(`Dead-Letter Queue entry for "${name}" did not match reason ${String(reasonMatch)}.`)
+    }
+    return this
+  }
+
   clear(): this {
     this.jobs.length = 0
     this.chains.length = 0
     this.batches.length = 0
+    this.dlq.length = 0
     return this
   }
 
@@ -466,6 +522,360 @@ export function restoreAllFakes(): void {
   activeNotifications = null
   activeDisks.clear()
 }
+
+// =============================================================================
+// Wave 3 Fakes: SMS, Push (APNs/FCM), Chat/Slack, Search Engine & Redis
+// =============================================================================
+
+export interface SentSmsRecord {
+  to: string
+  body: string
+  from?: string
+  sentAt: number
+}
+
+export class FakeSms implements Disposable {
+  private readonly records: SentSmsRecord[] = []
+  constructor() { registerTestCleanup(() => { this.clear() }) }
+  send(msg: { to: string, body: string, from?: string }): this {
+    this.records.push({ ...msg, sentAt: Date.now() })
+    return this
+  }
+
+  sent(): SentSmsRecord[] { return [...this.records] }
+  assertSentTo(phone: string, bodyMatch?: string | RegExp): this {
+    const hits = this.records.filter(r => r.to === phone)
+    if (hits.length === 0)
+      throw new Error(`Expected SMS sent to "${phone}", found none.`)
+    if (bodyMatch !== undefined) {
+      const ok = hits.some(r => (bodyMatch instanceof RegExp ? bodyMatch.test(r.body) : r.body.includes(bodyMatch)))
+      if (!ok)
+        throw new Error(`SMS to "${phone}" did not match ${String(bodyMatch)}.`)
+    }
+    return this
+  }
+
+  assertNothingSent(): this {
+    if (this.records.length > 0)
+      throw new Error(`Expected 0 SMS messages sent, got ${this.records.length}.`)
+    return this
+  }
+
+  clear(): this {
+    this.records.length = 0
+    return this
+  }
+  [Symbol.dispose](): void { this.clear() }
+}
+
+export interface SentPushRecord {
+  token: string
+  title: string
+  body: string
+  platform?: 'apns' | 'fcm'
+  data?: Record<string, unknown>
+  sentAt: number
+}
+
+export class FakePush implements Disposable {
+  private readonly records: SentPushRecord[] = []
+  constructor() { registerTestCleanup(() => { this.clear() }) }
+  send(msg: { token: string, title: string, body: string, platform?: 'apns' | 'fcm', data?: Record<string, unknown> }): this {
+    this.records.push({ ...msg, sentAt: Date.now() })
+    return this
+  }
+
+  sent(): SentPushRecord[] { return [...this.records] }
+  assertSentTo(token: string, match?: string | RegExp): this {
+    const hits = this.records.filter(r => r.token === token)
+    if (hits.length === 0)
+      throw new Error(`Expected push notification sent to token "${token}".`)
+    if (match !== undefined) {
+      const ok = hits.some((r) => {
+        const txt = `${r.title} ${r.body}`
+        return match instanceof RegExp ? match.test(txt) : txt.includes(match)
+      })
+      if (!ok)
+        throw new Error(`Push notification to "${token}" did not match ${String(match)}.`)
+    }
+    return this
+  }
+
+  assertNothingSent(): this {
+    if (this.records.length > 0)
+      throw new Error(`Expected 0 push notifications sent, got ${this.records.length}.`)
+    return this
+  }
+
+  clear(): this {
+    this.records.length = 0
+    return this
+  }
+  [Symbol.dispose](): void { this.clear() }
+}
+
+export interface SentChatRecord {
+  channel: string
+  text: string
+  blocks?: unknown[]
+  sentAt: number
+}
+
+export class FakeChat implements Disposable {
+  private readonly records: SentChatRecord[] = []
+  constructor() { registerTestCleanup(() => { this.clear() }) }
+  send(msg: { channel: string, text: string, blocks?: unknown[] }): this {
+    this.records.push({ ...msg, sentAt: Date.now() })
+    return this
+  }
+
+  sent(): SentChatRecord[] { return [...this.records] }
+  assertPostedTo(channel: string, match?: string | RegExp): this {
+    const hits = this.records.filter(r => r.channel === channel)
+    if (hits.length === 0)
+      throw new Error(`Expected chat message posted to "${channel}".`)
+    if (match !== undefined) {
+      const ok = hits.some(r => (match instanceof RegExp ? match.test(r.text) : r.text.includes(match)))
+      if (!ok)
+        throw new Error(`Chat message to "${channel}" did not match ${String(match)}.`)
+    }
+    return this
+  }
+
+  assertNothingPosted(): this {
+    if (this.records.length > 0)
+      throw new Error(`Expected 0 chat messages posted, got ${this.records.length}.`)
+    return this
+  }
+
+  clear(): this {
+    this.records.length = 0
+    return this
+  }
+  [Symbol.dispose](): void { this.clear() }
+}
+
+export class FakeSearch implements Disposable {
+  private readonly indexes = new Map<string, Map<string, Record<string, unknown>>>()
+  constructor() { registerTestCleanup(() => { this.clear() }) }
+
+  index(indexName: string, doc: Record<string, unknown> & { id: string | number }): this {
+    if (!this.indexes.has(indexName))
+      this.indexes.set(indexName, new Map())
+    this.indexes.get(indexName)!.set(String(doc.id), structuredClone(doc))
+    return this
+  }
+
+  delete(indexName: string, id: string | number): boolean {
+    return this.indexes.get(indexName)?.delete(String(id)) ?? false
+  }
+
+  search<T = Record<string, unknown>>(
+    indexName: string,
+    query: string,
+    options: { filter?: Record<string, unknown>, limit?: number } = {},
+  ): T[] {
+    const docs = Array.from(this.indexes.get(indexName)?.values() ?? [])
+    const needle = query.trim().toLowerCase()
+    const matched = docs.filter((doc) => {
+      if (options.filter) {
+        for (const [k, v] of Object.entries(options.filter)) {
+          if (doc[k] !== v)
+            return false
+        }
+      }
+      if (!needle)
+        return true
+      return JSON.stringify(doc).toLowerCase().includes(needle)
+    })
+    return (options.limit !== undefined ? matched.slice(0, options.limit) : matched) as T[]
+  }
+
+  assertIndexed(indexName: string, id: string | number): this {
+    if (!this.indexes.get(indexName)?.has(String(id)))
+      throw new Error(`Expected document "${id}" to be indexed in "${indexName}".`)
+    return this
+  }
+
+  assertNotIndexed(indexName: string, id: string | number): this {
+    if (this.indexes.get(indexName)?.has(String(id)))
+      throw new Error(`Expected document "${id}" NOT to be indexed in "${indexName}".`)
+    return this
+  }
+
+  clear(): this {
+    this.indexes.clear()
+    return this
+  }
+  [Symbol.dispose](): void { this.clear() }
+}
+
+export class FakeRedis implements Disposable {
+  private readonly store = new Map<string, { value: string, expiresAt?: number }>()
+  private readonly hashes = new Map<string, Map<string, string>>()
+  private readonly lists = new Map<string, string[]>()
+  private readonly zsets = new Map<string, Map<string, number>>()
+  private readonly channels = new Map<string, Set<(msg: string) => void>>()
+
+  constructor() { registerTestCleanup(() => { this.flushall() }) }
+
+  private isExpired(entry: { expiresAt?: number }): boolean {
+    return entry.expiresAt !== undefined && Date.now() >= entry.expiresAt
+  }
+
+  set(key: string, value: string | number, options: { exSec?: number, pxMs?: number } = {}): 'OK' {
+    const ttlMs = options.pxMs ?? (options.exSec !== undefined ? options.exSec * 1000 : undefined)
+    this.store.set(key, {
+      value: String(value),
+      expiresAt: ttlMs !== undefined ? Date.now() + ttlMs : undefined,
+    })
+    return 'OK'
+  }
+
+  get(key: string): string | null {
+    const entry = this.store.get(key)
+    if (!entry)
+      return null
+    if (this.isExpired(entry)) {
+      this.store.delete(key)
+      return null
+    }
+    return entry.value
+  }
+
+  del(key: string): number {
+    let deleted = 0
+    if (this.store.delete(key))
+      deleted++
+    if (this.hashes.delete(key))
+      deleted++
+    if (this.lists.delete(key))
+      deleted++
+    if (this.zsets.delete(key))
+      deleted++
+    return deleted
+  }
+
+  incr(key: string): number {
+    const cur = Number.parseInt(this.get(key) ?? '0', 10)
+    const next = cur + 1
+    const existing = this.store.get(key)
+    this.store.set(key, { value: String(next), expiresAt: existing?.expiresAt })
+    return next
+  }
+
+  expire(key: string, seconds: number): boolean {
+    const entry = this.store.get(key)
+    if (!entry)
+      return false
+    entry.expiresAt = Date.now() + seconds * 1000
+    return true
+  }
+
+  ttl(key: string): number {
+    const entry = this.store.get(key)
+    if (!entry || this.isExpired(entry))
+      return -2
+    if (entry.expiresAt === undefined)
+      return -1
+    return Math.max(0, Math.ceil((entry.expiresAt - Date.now()) / 1000))
+  }
+
+  hset(key: string, field: string, value: string): number {
+    if (!this.hashes.has(key))
+      this.hashes.set(key, new Map())
+    const h = this.hashes.get(key)!
+    const isNew = !h.has(field)
+    h.set(field, value)
+    return isNew ? 1 : 0
+  }
+
+  hget(key: string, field: string): string | null {
+    return this.hashes.get(key)?.get(field) ?? null
+  }
+
+  hgetall(key: string): Record<string, string> {
+    return Object.fromEntries(this.hashes.get(key)?.entries() ?? [])
+  }
+
+  lpush(key: string, ...values: string[]): number {
+    if (!this.lists.has(key))
+      this.lists.set(key, [])
+    const list = this.lists.get(key)!
+    for (const v of values)
+      list.unshift(v)
+    return list.length
+  }
+
+  lrange(key: string, start: number, stop: number): string[] {
+    const list = this.lists.get(key) ?? []
+    const end = stop < 0 ? list.length + stop + 1 : stop + 1
+    return list.slice(start, end)
+  }
+
+  zadd(key: string, score: number, member: string): number {
+    if (!this.zsets.has(key))
+      this.zsets.set(key, new Map())
+    const z = this.zsets.get(key)!
+    const isNew = !z.has(member)
+    z.set(member, score)
+    return isNew ? 1 : 0
+  }
+
+  zrange(key: string, start: number = 0, stop: number = -1): string[] {
+    const entries = Array.from(this.zsets.get(key)?.entries() ?? []).sort((a, b) => a[1] - b[1]).map(e => e[0])
+    const end = stop < 0 ? entries.length + stop + 1 : stop + 1
+    return entries.slice(start, end)
+  }
+
+  subscribe(channel: string, listener: (msg: string) => void): () => void {
+    if (!this.channels.has(channel))
+      this.channels.set(channel, new Set())
+    this.channels.get(channel)!.add(listener)
+    return () => { this.channels.get(channel)?.delete(listener) }
+  }
+
+  publish(channel: string, message: string): number {
+    const subs = this.channels.get(channel)
+    if (!subs)
+      return 0
+    for (const cb of subs)
+      cb(message)
+    return subs.size
+  }
+
+  assertHas(key: string, expectedValue?: string): this {
+    const actual = this.get(key)
+    if (actual === null)
+      throw new Error(`Expected Redis key "${key}" to exist.`)
+    if (expectedValue !== undefined && actual !== expectedValue)
+      throw new Error(`Expected Redis key "${key}"="${expectedValue}", got "${actual}".`)
+    return this
+  }
+
+  assertMissing(key: string): this {
+    if (this.get(key) !== null)
+      throw new Error(`Expected Redis key "${key}" to be missing.`)
+    return this
+  }
+
+  flushall(): this {
+    this.store.clear()
+    this.hashes.clear()
+    this.lists.clear()
+    this.zsets.clear()
+    this.channels.clear()
+    return this
+  }
+
+  [Symbol.dispose](): void { this.flushall() }
+}
+
+export const sms: { fake: () => FakeSms } = { fake: () => new FakeSms() }
+export const push: { fake: () => FakePush } = { fake: () => new FakePush() }
+export const chat: { fake: () => FakeChat } = { fake: () => new FakeChat() }
+export const search: { fake: () => FakeSearch } = { fake: () => new FakeSearch() }
+export const redis: { fake: () => FakeRedis } = { fake: () => new FakeRedis() }
 
 try {
   afterEach(() => restoreAllFakes())
