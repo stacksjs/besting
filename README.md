@@ -1,8 +1,10 @@
-<p align="center"><img src=".github/art/cover.jpg" alt="Social Card of this repo"></p>
+<p align="center"><img src="packages/desktop/assets/icon.png" width="112" height="112" alt="Besting Logo"></p>
 
-[![npm version](https://img.shields.io/npm/v/besting?style=flat-square)](https://npmjs.com/package/besting)
-[![GitHub Actions](https://img.shields.io/github/actions/workflow/status/stacksjs/besting/ci.yml?style=flat-square&branch=main)](https://github.com/stacksjs/besting/actions?query=workflow%3Aci)
-[![Commitizen friendly](https://img.shields.io/badge/commitizen-friendly-brightgreen.svg)](http://commitizen.github.io/cz-cli/)
+<p align="center">
+<a href="https://npmjs.com/package/besting"><img src="https://img.shields.io/npm/v/besting?style=flat-square" alt="npm version"></a>
+<a href="https://github.com/stacksjs/besting/actions?query=workflow%3Aci"><img src="https://img.shields.io/github/actions/workflow/status/stacksjs/besting/ci.yml?style=flat-square&branch=main" alt="GitHub Actions"></a>
+<a href="http://commitizen.github.io/cz-cli/"><img src="https://img.shields.io/badge/commitizen-friendly-brightgreen.svg" alt="Commitizen friendly"></a>
+</p>
 
 # Besting
 
@@ -15,6 +17,7 @@ The fluent, Pest + Playwright + Laravel-inspired testing framework built for **B
 - **Mocks, Seeded Data, Contracts, Security & Full-Stack Primitives** — deterministic `clock.useFakeTimers()`, `mockRandom(seed)`, `spyOnMethod()`, `mockEnv`/`mockConsole`/`mockFs`, zero-dep `besting/faker` (Luhn cards, ULIDs, addresses), QuickCheck `stateMachine()` shrinking, `besting/http` (`AssertableJson`, VCR `http.cassette()`, OpenAPI fuzzer, GraphQL/RPC, multipart, SSE, rate-limit `burst()`, security headers, `http.fake`), `besting/contracts` (Pact-style zero-broker), `besting/security` (OWASP probes), `besting/db` (SQLite + `Bun.sql` Postgres/MySQL, migration reversibility & zero-downtime SQL), `besting/auth` (RBAC/ABAC policy matrix, JWT, WebAuthn passkeys), `besting/dynamodb`, `besting/fakes` (Redis, Search, SMS, Push, Chat, Mail linter, Queue DLQ, Storage, Notifications), `besting/arch`, `besting/prop`, `besting/bench`, `besting/a11y`, `besting/snapshots` (pure-Bun RGBA PNG pixel diffing + masking + non-blank guard), and `besting/stress`.
 - **Browser & Virtual DOM 3.0** — Pure-Bun CDP browser testing (HAR 1.2 record/replay, CDP failure screencast + HTML visual diff curtain slider, Chrome extensions, iframe & Shadow DOM locators, downloads, responsive viewport matrices, warm `browser.pool()`, Dusk `page.chain()`, macOS `prepareMacChrome()`, `besting setup-browser --download`, WCAG A/AA audits) plus sub-ms `VirtualPage` (`very-happy-dom`, inline scripts, Enter-key form submit).
 - **First-Class Ecosystem Suites** — `besting/stx` (streaming SSR & `<Suspense>`, islands 0-JS check, SEO/OpenGraph/JSON-LD, PWA, template linter, form/CSRF, SSG link crawler, theme tokens, 40-composable `mockComposables()`, outbox, file router, bundle/Crosswind budgets, native bridge), `besting/craft` (AppKit/native handles, entitlements/privacy/dylib audits, Ed25519 update feeds, multi-window isolation, renderer contract suite, Linux Xvfb wrapper, hang watchdog, iOS/Android drivers, GPU budgets), and `besting/stacks` (`stacks.boot`, multi-tenancy fuzzer, billing lifecycle, IPC `startService()`, Lighthouse, Stripe/GitHub webhooks, AI evals, feature flags, i18n, Fake HQ, health & Cloud IaC safe-diff).
+- **Pure Native macOS Desktop App (`Besting.app`)** — Built with **stx** and **Craft** (AppKit + `zig-js`, ~4 MB native host, zero WebView / zero WebKit) featuring multi-color HQ workspaces (`Overview`, `Tests` side-by-side `SplitView`, `Mutations`, `Audit & Health`, native `Settings`), `⌘K` workspace switcher, one-click open-in-editor, AI fix-prompt copy, and orphan snapshot pruning.
 - **Next-Gen Runner, Quality Gates & AI-Native DX** — `bunfig`-validated `besting.config.ts` (`--config` + `besting/presets`), import-graph `--changed`, timing-balanced `--shard`, `--failed-first`, flake telemetry, `--detect-leaks`, token-aware mutation testing (`besting mutate`), LCOV & git diff-coverage (`besting coverage`), suite health auditor & orphan snapshot pruner (`besting audit`, `besting snapshots --prune`), self-contained `--reporter=html`, `--reporter=ndjson`, `--reporter=github-summary`, Chrome/Perfetto `--trace-out`, live `besting ui`, `runner: 'zig'` projects, and built-in **`besting mcp`** stdio server for AI coding agents.
 
 ## Installation
@@ -347,6 +350,22 @@ export default defineConfig({
     { name: 'native', include: ['test/native/**/*.test.ts'], onlyOn: ['darwin'], workers: 1 },
   ],
 })
+```
+
+## Native macOS Desktop App (`Besting.app`)
+
+Besting ships a pure native macOS desktop companion built with **stx** (`compileNativeBundle`) and **Craft** (AppKit + `zig-js` — zero WebView, zero WebKit):
+
+- **Overview (`⌘1`)** — Signature emerald glassmorphic hub with Pass-Rate Health Ring, quick actions (`Run All ⌘R`, `Run Changed ⌘⇧C`, `Audit Suite`), 2×2 status cards, and failing/spotlight test list.
+- **Tests (`⌘2`)** — Cobalt workspace with status filter pills (`All`, `Failed`, `Passed`, `Flaky`, `Slow`), live search, and side-by-side `SplitView` inspector with single-file re-run, SF Mono trace viewer, **Open in Editor (`⌘⇧E`)**, and **Copy AI Fix Prompt (`⌘⇧P`)**.
+- **Mutations (`⌘3`)** — Amethyst workspace to run token-aware mutation checks on git-changed source files, inspect surviving mutant diffs (`original → replacement`), jump to line, or copy AI kill prompts.
+- **Audit & Health (`⌘4`)** — Amber diagnostics panel with zero-assertion / `.only` hazard checks, slowest-files leaderboard, flaky history, and one-click **Prune Orphan Snapshots**.
+- **Workspace Switcher (`⌘K`) & Native Settings (`⌘,`)** — Auto-discovers local repositories across `~/Code/Tools`, `~/Code/Apps`, and `~/Code`, manages preferred editor (`Cursor`, `VS Code`, `Zed`, `Antigravity`), bounded worker concurrency, and Environment Doctor.
+
+```bash
+bun run desktop:build   # Compile stx screens + Craft AppKit host into dist/Besting.app
+bun run desktop:dev     # Build and launch Besting.app
+bun run desktop:test    # Build with --test-driver and run pure-native Craft E2E tests
 ```
 
 ## CLI
