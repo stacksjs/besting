@@ -241,7 +241,7 @@ export class CraftApp {
   async waitUntil(
     predicate: (snap: CraftAppSnapshot) => boolean,
     description: string,
-    timeoutMs = this.defaultTimeout,
+    timeoutMs: number = this.defaultTimeout,
   ): Promise<CraftAppSnapshot> {
     const deadline = Date.now() + timeoutMs
     let lastSnap: CraftAppSnapshot | null = null
@@ -273,7 +273,7 @@ export class CraftApp {
   }
 
   /** Wait until Craft's main window is shown, hydrated, and (when required) session-authorized. */
-  async waitForReady(timeoutMs = this.defaultTimeout): Promise<this> {
+  async waitForReady(timeoutMs: number = this.defaultTimeout): Promise<this> {
     const snap = await this.waitUntil((s) => {
       if (s.sessionFailure)
         return true
@@ -292,7 +292,7 @@ export class CraftApp {
   }
 
   /** Send an atomic test-driver action JSON and wait for Craft's matching `result-<n>.json`. */
-  async sendAction(payload: Record<string, unknown>, timeoutMs = this.defaultTimeout): Promise<CraftActionResult> {
+  async sendAction(payload: Record<string, unknown>, timeoutMs: number = this.defaultTimeout): Promise<CraftActionResult> {
     const seq = ++this.actionSeq
     const actionFile = path.join(this.dir, `action-${String(seq).padStart(4, '0')}.json`)
     const resultFile = path.join(this.dir, `result-${String(seq).padStart(4, '0')}.json`)
@@ -430,7 +430,7 @@ export class CraftApp {
     return this
   }
 
-  async waitForWindow(windowName: string, timeoutMs = this.defaultTimeout): Promise<CraftWindowSnapshot> {
+  async waitForWindow(windowName: string, timeoutMs: number = this.defaultTimeout): Promise<CraftWindowSnapshot> {
     await this.waitUntil(
       s => s.windows.some(w => w.name === windowName && w.shown),
       `window "${windowName}" to open`,

@@ -11,6 +11,9 @@
     "paths": {
       "besting": [
         "./packages/besting/src/index.ts"
+      ],
+      "besting/*": [
+        "./packages/besting/src/*.ts"
       ]
     },
     "resolveJsonModule": true,
@@ -33,6 +36,7 @@
   },
   "exclude": [
     "node_modules",
+    "packages/*/dist",
     "packages/*/test",
     "packages/benchmarks",
     "docs/dist"
