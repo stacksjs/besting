@@ -403,10 +403,252 @@ export class TestDatabase implements Disposable, AsyncDisposable {
   }
 }
 
+export type SqlDialect = 'postgres' | 'mysql' | 'sqlite'
+
+export interface SqlDriverAdapter {
+  dialect?: SqlDialect
+  query: (sql: string, params?: unknown[]) => Promise<unknown[]> | unknown[]
+  exec: (sql: string) => Promise<void> | void
+  close?: () => Promise<void> | void
+}
+
+export interface SqlTestDatabaseOptions {
+  dialect?: SqlDialect
+  schema?: string
+}
+
+function quoteIdent(ident: string, dialect: SqlDialect): string {
+  return dialect === 'mysql' ? `\`${ident.replace(/`/g, '``')}\`` : `"${ident.replace(/"/g, '""')}"`
+}
+
+function placeholder(index: number, dialect: SqlDialect): string {
+  return dialect === 'postgres' ? `$${index}` : '?'
+}
+
+function buildDialectWhere(where: Record<string, unknown>, dialect: SqlDialect): { sql: string, params: unknown[] } {
+  const entries = Object.entries(where)
+  if (entries.length === 0)
+    return { sql: '', params: [] }
+  const parts: string[] = []
+  const params: unknown[] = []
+  let idx = 1
+  for (const [col, val] of entries) {
+    const q = quoteIdent(col, dialect)
+    if (val === null) {
+      parts.push(`${q} IS NULL`)
+    }
+    else {
+      parts.push(`${q} = ${placeholder(idx++, dialect)}`)
+      params.push(val)
+    }
+  }
+  return { sql: ` WHERE ${parts.join(' AND ')}`, params }
+}
+
+function detectDialect(url: string): SqlDialect {
+  if (/^mysql/i.test(url))
+    return 'mysql'
+  if (/^postgres/i.test(url))
+    return 'postgres'
+  return 'sqlite'
+}
+
+function createBunSqlAdapter(url: string, explicitDialect?: SqlDialect): SqlDriverAdapter {
+  const dialect = explicitDialect ?? detectDialect(url)
+  const BunAny = Bun as any
+  if (typeof BunAny.SQL !== 'function') {
+    throw new Error('Bun.SQL is not available in this runtime. Pass a SqlDriverAdapter or use db.memory()/db.disposable() for SQLite.')
+  }
+  const client = new BunAny.SQL(url)
+  return {
+    dialect,
+    query: async (sql: string, params: unknown[] = []) => {
+      if (typeof client.unsafe === 'function')
+        return await client.unsafe(sql, params)
+      return await client(sql)
+    },
+    exec: async (sql: string) => {
+      if (typeof client.unsafe === 'function')
+        await client.unsafe(sql)
+      else
+        await client(sql)
+    },
+    close: async () => {
+      if (typeof client.close === 'function')
+        await client.close()
+    },
+  }
+}
+
+function adaptTestDatabase(sqliteDb: TestDatabase): SqlDriverAdapter {
+  return {
+    dialect: 'sqlite',
+    query: (sql: string, params: unknown[] = []) => sqliteDb.raw(sql, params),
+    exec: (sql: string) => { sqliteDb.exec(sql) },
+    close: () => sqliteDb.close(),
+  }
+}
+
+/**
+ * Multi-driver async SQL test harness supporting `Bun.SQL` (Postgres, MySQL, SQLite),
+ * `TestDatabase`, or any custom `SqlDriverAdapter`.
+ */
+export class SqlTestDatabase implements AsyncDisposable {
+  readonly dialect: SqlDialect
+  readonly schema: string | null
+  private readonly adapter: SqlDriverAdapter
+  private queryLog: Array<{ sql: string, params: unknown[] }> = []
+  private closed = false
+
+  constructor(source: string | SqlDriverAdapter | TestDatabase, options: SqlTestDatabaseOptions = {}) {
+    if (source instanceof TestDatabase) {
+      this.adapter = adaptTestDatabase(source)
+      this.dialect = options.dialect ?? 'sqlite'
+    }
+    else if (typeof source === 'string') {
+      this.adapter = createBunSqlAdapter(source, options.dialect)
+      this.dialect = options.dialect ?? this.adapter.dialect ?? detectDialect(source)
+    }
+    else {
+      this.adapter = source
+      this.dialect = options.dialect ?? source.dialect ?? 'postgres'
+    }
+    this.schema = options.schema ?? null
+  }
+
+  private qualifyTable(table: string): string {
+    const qTable = quoteIdent(table, this.dialect)
+    if (this.schema && this.dialect !== 'sqlite')
+      return `${quoteIdent(this.schema, this.dialect)}.${qTable}`
+    return qTable
+  }
+
+  async createSchema(schemaName: string): Promise<this> {
+    if (this.dialect === 'postgres') {
+      const q = quoteIdent(schemaName, 'postgres')
+      await this.exec(`CREATE SCHEMA IF NOT EXISTS ${q}`)
+      await this.exec(`SET search_path TO ${q}`)
+    }
+    else if (this.dialect === 'mysql') {
+      const q = quoteIdent(schemaName, 'mysql')
+      await this.exec(`CREATE DATABASE IF NOT EXISTS ${q}`)
+      await this.exec(`USE ${q}`)
+    }
+    return this
+  }
+
+  async dropSchema(schemaName: string): Promise<this> {
+    if (this.dialect === 'postgres')
+      await this.exec(`DROP SCHEMA IF EXISTS ${quoteIdent(schemaName, 'postgres')} CASCADE`)
+    else if (this.dialect === 'mysql')
+      await this.exec(`DROP DATABASE IF EXISTS ${quoteIdent(schemaName, 'mysql')}`)
+    return this
+  }
+
+  async exec(sql: string): Promise<this> {
+    this.queryLog.push({ sql, params: [] })
+    await this.adapter.exec(sql)
+    return this
+  }
+
+  async raw<T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T[]> {
+    this.queryLog.push({ sql, params })
+    return await this.adapter.query(sql, params) as T[]
+  }
+
+  async insert<T extends Record<string, unknown>>(table: string, row: T): Promise<T> {
+    const keys = Object.keys(row)
+    const cols = keys.map(k => quoteIdent(k, this.dialect)).join(', ')
+    const ph = keys.map((_, i) => placeholder(i + 1, this.dialect)).join(', ')
+    const values = keys.map(k => row[k])
+    await this.raw(`INSERT INTO ${this.qualifyTable(table)} (${cols}) VALUES (${ph})`, values)
+    return { ...row }
+  }
+
+  async select<T = Record<string, unknown>>(table: string, where: Record<string, unknown> = {}): Promise<T[]> {
+    const clause = buildDialectWhere(where, this.dialect)
+    return await this.raw<T>(`SELECT * FROM ${this.qualifyTable(table)}${clause.sql}`, clause.params)
+  }
+
+  async count(table: string, where: Record<string, unknown> = {}): Promise<number> {
+    const clause = buildDialectWhere(where, this.dialect)
+    const rows = await this.raw<{ cnt: number | string }>(`SELECT COUNT(*) as cnt FROM ${this.qualifyTable(table)}${clause.sql}`, clause.params)
+    return Number(rows[0]?.cnt ?? 0)
+  }
+
+  async transaction<T>(fn: (db: SqlTestDatabase) => T | Promise<T>): Promise<T> {
+    await this.exec('BEGIN')
+    try {
+      return await fn(this)
+    }
+    finally {
+      try {
+        await this.exec('ROLLBACK')
+      }
+      catch {}
+    }
+  }
+
+  queries(): Array<{ sql: string, params: unknown[] }> {
+    return [...this.queryLog]
+  }
+
+  clearQueryLog(): this {
+    this.queryLog = []
+    return this
+  }
+
+  async assertQueryCount(
+    expectedOrPredicate: number | ((count: number) => boolean),
+    fn: () => unknown | Promise<unknown>,
+  ): Promise<this> {
+    const before = this.queryLog.length
+    await fn()
+    const delta = this.queryLog.length - before
+    const ok = typeof expectedOrPredicate === 'function' ? expectedOrPredicate(delta) : delta === expectedOrPredicate
+    if (!ok)
+      throw new Error(`SQL query count assertion failed: executed ${delta} query(ies).`)
+    return this
+  }
+
+  async assertHas(table: string, where: Record<string, unknown>): Promise<this> {
+    const cnt = await this.count(table, where)
+    if (cnt === 0)
+      throw new Error(`Expected table "${table}" to contain a row matching ${JSON.stringify(where)}.`)
+    return this
+  }
+
+  async assertMissing(table: string, where: Record<string, unknown>): Promise<this> {
+    const cnt = await this.count(table, where)
+    if (cnt > 0)
+      throw new Error(`Expected table "${table}" not to contain a row matching ${JSON.stringify(where)}, found ${cnt}.`)
+    return this
+  }
+
+  async assertCount(table: string, expected: number, where: Record<string, unknown> = {}): Promise<this> {
+    const actual = await this.count(table, where)
+    if (actual !== expected)
+      throw new Error(`Expected table "${table}" to have ${expected} row(s), got ${actual}.`)
+    return this
+  }
+
+  async close(): Promise<void> {
+    if (this.closed)
+      return
+    this.closed = true
+    await this.adapter.close?.()
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.close()
+  }
+}
+
 export interface DbHelper {
   memory: () => TestDatabase
   connect: (filePath: string, options?: { allowDestructive?: boolean }) => TestDatabase
   disposable: (prefix?: string) => TestDatabase
+  sql: (source: string | SqlDriverAdapter | TestDatabase, options?: SqlTestDatabaseOptions) => SqlTestDatabase
   faker: (startSeq?: number) => FakeDataHelpers
 }
 
@@ -419,5 +661,7 @@ export const db: DbHelper = {
     const filePath = path.join(dir, 'test.sqlite')
     return new TestDatabase({ filePath, ownsFile: true, cleanupDir: dir, allowDestructive: true })
   },
+  sql: (source: string | SqlDriverAdapter | TestDatabase, options?: SqlTestDatabaseOptions) =>
+    new SqlTestDatabase(source, options),
   faker: createFakeHelpers,
 }

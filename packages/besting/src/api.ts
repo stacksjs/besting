@@ -19,6 +19,7 @@ import {
   resolveJsonPath,
 } from './assertable-json'
 import { CookieAssertion, CookieJar, extractSetCookies } from './cookie'
+import { registerTestCleanup } from './process'
 
 export type FetchHandler = (request: Request) => Response | Promise<Response>
 export type ApiTarget = string | FetchHandler | { fetch: FetchHandler }
@@ -37,6 +38,30 @@ export type ValidationErrorExpectation =
   | string
   | readonly string[]
   | Record<string, string | RegExp | readonly (string | RegExp)[]>
+
+export interface SecurityHeadersOptions {
+  csp?: boolean | string | RegExp
+  hsts?: boolean | string | RegExp
+  xContentTypeOptions?: boolean | string | RegExp
+  xFrameOptions?: boolean | string | RegExp
+  referrerPolicy?: boolean | string | RegExp
+  permissionsPolicy?: boolean | string | RegExp
+}
+
+export interface SseEvent {
+  event: string
+  data: string
+  id?: string
+  retry?: number
+  json: <T = any>() => T
+}
+
+export interface BurstOptions {
+  method?: string
+  body?: unknown
+  concurrency?: number
+  headers?: Record<string, string>
+}
 
 // =============================================================================
 // Buffered TestResponse with Synchronous Fluent Assertions
@@ -188,6 +213,38 @@ export class TestResponse {
   assertHeaderMissing(name: string): this {
     if (this.headers.has(name))
       throw new Error(`Expected header "${name}" to be missing, but got "${this.headers.get(name)}".`)
+    return this
+  }
+
+  assertSecurityHeaders(options: SecurityHeadersOptions = {
+    xContentTypeOptions: 'nosniff',
+    xFrameOptions: true,
+    referrerPolicy: true,
+  }): this {
+    const checks: Array<[keyof SecurityHeadersOptions, string]> = [
+      ['csp', 'content-security-policy'],
+      ['hsts', 'strict-transport-security'],
+      ['xContentTypeOptions', 'x-content-type-options'],
+      ['xFrameOptions', 'x-frame-options'],
+      ['referrerPolicy', 'referrer-policy'],
+      ['permissionsPolicy', 'permissions-policy'],
+    ]
+    for (const [optKey, headerName] of checks) {
+      const rule = options[optKey]
+      if (rule === undefined || rule === false)
+        continue
+      const actual = this.headers.get(headerName)
+      if (!actual)
+        throw new Error(`Expected security header "${headerName}" to be present on ${this.method} ${this.url}.`)
+      if (rule instanceof RegExp) {
+        if (!rule.test(actual))
+          throw new Error(`Expected security header "${headerName}" ("${actual}") to match ${rule}.`)
+      }
+      else if (typeof rule === 'string') {
+        if (actual.toLowerCase() !== rule.toLowerCase() && !actual.toLowerCase().includes(rule.toLowerCase()))
+          throw new Error(`Expected security header "${headerName}" to match "${rule}", got "${actual}".`)
+      }
+    }
     return this
   }
 
@@ -611,6 +668,304 @@ export class HttpTestClient {
   options(pathname: string, init?: RequestInit): Promise<TestResponse> {
     return this.request('OPTIONS', pathname, undefined, init)
   }
+
+  /** Open a Server-Sent Events (`text/event-stream`) connection and return an incremental assertion client. */
+  async sse(pathname: string, init: RequestInit = {}): Promise<SseStreamClient> {
+    const targetUrl = this.buildUrl(pathname)
+    const headers = new Headers(this.defaultHeaders)
+    if (!headers.has('Accept'))
+      headers.set('Accept', 'text/event-stream')
+    if (init.headers)
+      new Headers(init.headers).forEach((v, k) => headers.set(k, v))
+    const cookieHeader = this.jar.toHeader()
+    if (cookieHeader && !headers.has('Cookie'))
+      headers.set('Cookie', cookieHeader)
+
+    const req = new Request(targetUrl, {
+      ...init,
+      method: (init.method ?? 'GET').toUpperCase(),
+      headers,
+      redirect: this.redirectMode,
+    })
+
+    const raw = this.handler ? await this.handler(req) : await fetch(req)
+    return new SseStreamClient(raw, targetUrl)
+  }
+
+  /** Send a burst of requests (for rate-limit, idempotency, or concurrency testing). */
+  async burst(pathname: string, count: number, options: BurstOptions = {}): Promise<BurstResult> {
+    const method = (options.method ?? 'GET').toUpperCase()
+    const concurrency = Math.max(1, options.concurrency ?? 1)
+    const init: RequestInit = options.headers ? { headers: options.headers } : {}
+    const responses: TestResponse[] = []
+
+    if (concurrency === 1) {
+      for (let i = 0; i < count; i++)
+        responses.push(await this.request(method, pathname, options.body, init))
+    }
+    else {
+      let nextIdx = 0
+      const workers = Array.from({ length: Math.min(concurrency, count) }, async () => {
+        while (nextIdx < count) {
+          const idx = nextIdx++
+          responses[idx] = await this.request(method, pathname, options.body, init)
+        }
+      })
+      await Promise.all(workers)
+    }
+
+    return new BurstResult(responses, method, pathname)
+  }
+}
+
+export class SseStreamClient implements AsyncDisposable {
+  readonly response: Response
+  readonly url: string
+  private readonly reader: ReadableStreamDefaultReader<Uint8Array> | null
+  private readonly decoder = new TextDecoder()
+  private buffer = ''
+  private queue: SseEvent[] = []
+  private received: SseEvent[] = []
+  private done = false
+  private closed = false
+
+  constructor(response: Response, url: string) {
+    this.response = response
+    this.url = url
+    this.reader = response.body ? response.body.getReader() : null
+    if (!this.reader)
+      this.done = true
+  }
+
+  private parseEventBlock(block: string): SseEvent | null {
+    const lines = block.split(/\r?\n/)
+    let event = 'message'
+    const dataLines: string[] = []
+    let id: string | undefined
+    let retry: number | undefined
+    let hasField = false
+
+    for (const line of lines) {
+      if (!line || line.startsWith(':'))
+        continue
+      const colon = line.indexOf(':')
+      const field = colon === -1 ? line : line.slice(0, colon)
+      let value = colon === -1 ? '' : line.slice(colon + 1)
+      if (value.startsWith(' '))
+        value = value.slice(1)
+      hasField = true
+      if (field === 'event')
+        event = value || 'message'
+      else if (field === 'data')
+        dataLines.push(value)
+      else if (field === 'id')
+        id = value
+      else if (field === 'retry' && /^\d+$/.test(value))
+        retry = Number(value)
+    }
+
+    if (!hasField)
+      return null
+
+    const data = dataLines.join('\n')
+    return {
+      event,
+      data,
+      id,
+      retry,
+      json: <T = any>(): T => JSON.parse(data) as T,
+    }
+  }
+
+  private flushBuffer(final: boolean = false): void {
+    const sep = /\r?\n\r?\n/
+    while (true) {
+      const match = sep.exec(this.buffer)
+      if (!match)
+        break
+      const rawBlock = this.buffer.slice(0, match.index)
+      this.buffer = this.buffer.slice(match.index + match[0].length)
+      const parsed = this.parseEventBlock(rawBlock)
+      if (parsed) {
+        this.queue.push(parsed)
+        this.received.push(parsed)
+      }
+    }
+    if (final && this.buffer.trim()) {
+      const parsed = this.parseEventBlock(this.buffer)
+      this.buffer = ''
+      if (parsed) {
+        this.queue.push(parsed)
+        this.received.push(parsed)
+      }
+    }
+  }
+
+  async nextEvent(timeoutMs: number = 5_000): Promise<SseEvent | null> {
+    if (this.queue.length > 0)
+      return this.queue.shift()!
+    if (this.done || !this.reader)
+      return null
+
+    const deadline = Date.now() + timeoutMs
+    while (this.queue.length === 0 && !this.done) {
+      const remaining = deadline - Date.now()
+      if (remaining <= 0)
+        throw new Error(`Timed out after ${timeoutMs}ms waiting for next SSE event from ${this.url}`)
+
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const readRes = await Promise.race([
+        this.reader.read(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`Timed out after ${timeoutMs}ms waiting for SSE chunk from ${this.url}`)), remaining)
+        }),
+      ]).finally(() => {
+        if (timer)
+          clearTimeout(timer)
+      })
+
+      if (readRes.done) {
+        this.done = true
+        this.buffer += this.decoder.decode()
+        this.flushBuffer(true)
+        break
+      }
+      this.buffer += this.decoder.decode(readRes.value, { stream: true })
+      this.flushBuffer(false)
+    }
+
+    return this.queue.shift() ?? null
+  }
+
+  async collectAll(timeoutMs: number = 5_000): Promise<SseEvent[]> {
+    const out: SseEvent[] = []
+    while (true) {
+      const ev = await this.nextEvent(timeoutMs)
+      if (!ev)
+        break
+      out.push(ev)
+    }
+    return out
+  }
+
+  async assertNextEvent(
+    expectedEventOrPredicate?: string | ((ev: SseEvent) => boolean),
+    dataMatch?: string | RegExp | ((data: any, ev: SseEvent) => boolean),
+    timeoutMs: number = 5_000,
+  ): Promise<this> {
+    const ev = await this.nextEvent(timeoutMs)
+    if (!ev)
+      throw new Error(`Expected SSE event${typeof expectedEventOrPredicate === 'string' ? ` "${expectedEventOrPredicate}"` : ''}, but stream ${this.url} closed.`)
+
+    if (typeof expectedEventOrPredicate === 'string' && ev.event !== expectedEventOrPredicate)
+      throw new Error(`Expected SSE event "${expectedEventOrPredicate}", got "${ev.event}" (data: ${ev.data}).`)
+    if (typeof expectedEventOrPredicate === 'function' && !expectedEventOrPredicate(ev))
+      throw new Error(`SSE event "${ev.event}" did not satisfy predicate (data: ${ev.data}).`)
+
+    if (dataMatch !== undefined) {
+      if (typeof dataMatch === 'string') {
+        if (!ev.data.includes(dataMatch))
+          throw new Error(`Expected SSE event "${ev.event}" data to include "${dataMatch}", got "${ev.data}".`)
+      }
+      else if (dataMatch instanceof RegExp) {
+        if (!dataMatch.test(ev.data))
+          throw new Error(`Expected SSE event "${ev.event}" data "${ev.data}" to match ${dataMatch}.`)
+      }
+      else {
+        let parsed: any = ev.data
+        try {
+          parsed = JSON.parse(ev.data)
+        }
+        catch {}
+        if (!dataMatch(parsed, ev))
+          throw new Error(`SSE event "${ev.event}" data did not satisfy predicate (data: ${ev.data}).`)
+      }
+    }
+
+    return this
+  }
+
+  async assertClosesCleanly(timeoutMs: number = 5_000): Promise<this> {
+    const extra = await this.nextEvent(timeoutMs)
+    if (extra !== null)
+      throw new Error(`Expected SSE stream ${this.url} to close cleanly, but received extra event "${extra.event}".`)
+    return this
+  }
+
+  events(): SseEvent[] {
+    return [...this.received]
+  }
+
+  async close(): Promise<void> {
+    if (this.closed)
+      return
+    this.closed = true
+    this.done = true
+    try {
+      await this.reader?.cancel()
+    }
+    catch {}
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.close()
+  }
+}
+
+export class BurstResult {
+  readonly responses: TestResponse[]
+  readonly method: string
+  readonly pathname: string
+
+  constructor(responses: TestResponse[], method: string, pathname: string) {
+    this.responses = responses
+    this.method = method
+    this.pathname = pathname
+  }
+
+  statuses(): number[] {
+    return this.responses.map(r => r.status)
+  }
+
+  assertRateLimitedAfter(allowedCount: number): this {
+    const statuses = this.statuses()
+    const firstLimitedIdx = statuses.indexOf(429)
+    if (firstLimitedIdx === -1)
+      throw new Error(`Expected HTTP 429 rate-limit response on ${this.method} ${this.pathname} after ${allowedCount} requests, got statuses [${statuses.join(', ')}].`)
+    if (firstLimitedIdx !== allowedCount)
+      throw new Error(`Expected rate limit to trigger after ${allowedCount} request(s), but first 429 occurred at request #${firstLimitedIdx + 1} (statuses: [${statuses.join(', ')}]).`)
+    return this
+  }
+
+  assertHasRetryAfter(): this {
+    const limited = this.responses.filter(r => r.status === 429)
+    if (limited.length === 0)
+      throw new Error(`Expected at least one HTTP 429 response to check Retry-After header.`)
+    for (const res of limited) {
+      if (!res.headers.get('retry-after'))
+        throw new Error(`Expected HTTP 429 response on ${this.method} ${this.pathname} to include a Retry-After header.`)
+    }
+    return this
+  }
+
+  assertStatusCounts(expected: Record<number, number>): this {
+    const actual: Record<number, number> = {}
+    for (const r of this.responses)
+      actual[r.status] = (actual[r.status] ?? 0) + 1
+    for (const [codeStr, count] of Object.entries(expected)) {
+      const code = Number(codeStr)
+      if ((actual[code] ?? 0) !== count)
+        throw new Error(`Expected ${count} response(s) with status ${code}, got ${actual[code] ?? 0} (distribution: ${JSON.stringify(actual)}).`)
+    }
+    return this
+  }
+
+  assertAllOk(): this {
+    const bad = this.responses.find(r => !r.ok)
+    if (bad)
+      throw new Error(`Expected all ${this.responses.length} burst requests to succeed, got HTTP ${bad.status}.`)
+    return this
+  }
 }
 
 // =============================================================================
@@ -749,6 +1104,7 @@ export function httpFake(stubs: Record<string, HttpFakeResponder> = {}): HttpFak
     afterEach(() => restore())
   }
   catch {}
+  registerTestCleanup(restore)
 
   const toPred = (p: string | ((entry: RecordedHttpExchange) => boolean)): ((entry: RecordedHttpExchange) => boolean) =>
     typeof p === 'string' ? (entry => urlMatchesPattern(entry.url, p)) : p
