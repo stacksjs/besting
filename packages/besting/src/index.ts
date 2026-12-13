@@ -19,8 +19,23 @@ export * from './isolated'
 export * from './process'
 export * from './prop'
 export * from './snapshots'
-export * from './stacks'
+export {
+  cronMatchesDate,
+  stacks,
+  StacksActionTester,
+  StacksApp,
+  StacksSchedulerTester,
+  StacksWsClient,
+  type StacksActionContext,
+  type StacksBootHandle,
+  type StacksBootOptions,
+  type StacksDriver,
+  type StacksFakeBundle,
+  type StacksFakeKind,
+  type StacksServeOptions,
+} from './stacks'
 export * from './stress'
+export * from './stx'
 export * from './test'
 export * from './time'
 export * from './types'

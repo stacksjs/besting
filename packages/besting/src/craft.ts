@@ -1,14 +1,20 @@
 /**
- * Craft Native Desktop E2E Testing Module
+ * Craft Native Desktop, Mobile & Bridge Testing Suite (`besting/craft`)
  *
- * Drives real compiled Craft AppKit hosts (`CRAFT_TEST_DRIVER` / `--test-dir`)
- * and packaged Home/Stacks local agents with readable, chainable assertions.
+ * Drives real compiled Craft AppKit/GTK/Win32 hosts (`CRAFT_TEST_DRIVER`),
+ * packaged Home/Stacks local agents, in-memory `window.craft.*` bridge mocks
+ * for fast SDK tests, packaging/tree-hash verification, and mobile E2E reports.
  */
 import type { Subprocess } from 'bun'
+import type { VisualSnapshotOptions, VisualSnapshotResult } from './snapshots'
+import { createHash } from 'node:crypto'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import process from 'node:process'
+import { parseByteSize } from './bench'
+import { allocatePort, killProcessTree, sleep, terminateSubprocess } from './process'
+import { assertVisualSnapshot } from './snapshots'
 
 export interface CraftNodeSnapshot {
   id: string
@@ -64,39 +70,22 @@ export interface CraftActionResult {
 }
 
 export interface CraftLaunchOptions {
-  /** Path to a `.app` bundle (launches `Contents/MacOS/<AppName>`) OR direct executable path. */
   appPath: string
-  /** Optional explicit executable inside `.app` (defaults to Info.plist CFBundleExecutable or bundle basename). */
   executable?: string
-  /** Extra CLI arguments forwarded to the executable. */
   args?: string[]
-  /** Extra environment variables passed to the app process. */
   env?: Record<string, string | undefined>
-  /** Working directory for the launched process. */
   cwd?: string
-  /** Default timeout in milliseconds for wait helpers and actions (default: 15000). */
   timeout?: number
-  /** Custom test driver directory (defaults to a fresh temp directory cleaned up on close). */
   testDir?: string
-  /** Whether to wait for the native session to authorize during `waitForReady()` (default: true). */
   requireSession?: boolean
 }
 
 export interface CraftAgentProbeOptions {
-  /** Path to the `.app` bundle or agent executable (e.g. `BugHQ.app` using `home-app`). */
   appPath: string
-  /** Optional explicit agent executable path. */
   executable?: string
-  /** Optional port override for the agent loopback HTTP server. */
   port?: number
-  /** Extra environment variables passed to the agent process. */
   env?: Record<string, string | undefined>
-  /** Timeout in milliseconds waiting for the agent to start and mint a launch token (default: 15000). */
   timeout?: number
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise(resolve => setTimeout(resolve, ms))
 }
 
 function resolveExecutable(appPath: string, explicit?: string): string {
@@ -122,30 +111,241 @@ function resolveExecutable(appPath: string, explicit?: string): string {
   return resolved
 }
 
-function killProcessTree(pid: number, signal: NodeJS.Signals): void {
-  try {
-    process.kill(-pid, signal)
+function rectsOverlap(a: [number, number, number, number], b: [number, number, number, number]): boolean {
+  const [ax, ay, aw, ah] = a
+  const [bx, by, bw, bh] = b
+  if (aw <= 0 || ah <= 0 || bw <= 0 || bh <= 0)
+    return false
+  return ax < bx + bw && ax + aw > bx && ay < by + bh && ay + ah > by
+}
+
+// =============================================================================
+// Fluent Scoped Native Node & Window Handles
+// =============================================================================
+
+export class CraftNodeHandle {
+  private readonly app: CraftApp
+  readonly testId: string
+  readonly windowName: string
+
+  constructor(app: CraftApp, testId: string, windowName: string = 'main') {
+    this.app = app
+    this.testId = testId
+    this.windowName = windowName
   }
-  catch {
-    try {
-      process.kill(pid, signal)
+
+  snapshot(): CraftNodeSnapshot | null {
+    return this.app.node(this.testId, this.windowName)
+  }
+
+  private requireSnapshot(): CraftNodeSnapshot {
+    const snap = this.snapshot()
+    if (!snap)
+      throw new Error(`Craft node "${this.testId}" not found in window "${this.windowName}".`)
+    return snap
+  }
+
+  async press(): Promise<this> {
+    await this.app.press(this.testId, this.windowName)
+    return this
+  }
+
+  async click(): Promise<this> {
+    await this.app.click(this.testId, this.windowName)
+    return this
+  }
+
+  async fill(value: string): Promise<this> {
+    await this.app.fill(this.testId, value, this.windowName)
+    return this
+  }
+
+  async type(text: string): Promise<this> {
+    await this.app.type(this.testId, text, this.windowName)
+    return this
+  }
+
+  async submit(text: string = ''): Promise<this> {
+    await this.app.submit(this.testId, text, this.windowName)
+    return this
+  }
+
+  async key(keyName: string): Promise<this> {
+    await this.app.key(this.testId, keyName, this.windowName)
+    return this
+  }
+
+  async pick(value: string): Promise<this> {
+    await this.app.pick(this.testId, value, this.windowName)
+    return this
+  }
+
+  async hover(hovered: boolean = true): Promise<this> {
+    await this.app.hover(this.testId, hovered, this.windowName)
+    return this
+  }
+
+  async dragDivider(position: number, divider: number = 0): Promise<number[]> {
+    return this.app.dragSplit(this.testId, position, divider, this.windowName)
+  }
+
+  assertVisible(): this {
+    const n = this.requireSnapshot()
+    if (!n.visible)
+      throw new Error(`Expected Craft node "${this.testId}" to be visible in window "${this.windowName}".`)
+    return this
+  }
+
+  assertHidden(): this {
+    const n = this.snapshot()
+    if (n && n.visible)
+      throw new Error(`Expected Craft node "${this.testId}" to be hidden in window "${this.windowName}".`)
+    return this
+  }
+
+  assertEnabled(): this {
+    const n = this.requireSnapshot()
+    if (n.enabled === false)
+      throw new Error(`Expected Craft node "${this.testId}" to be enabled.`)
+    return this
+  }
+
+  assertDisabled(): this {
+    const n = this.requireSnapshot()
+    if (n.enabled !== false)
+      throw new Error(`Expected Craft node "${this.testId}" to be disabled.`)
+    return this
+  }
+
+  assertValue(expected: string): this {
+    const n = this.requireSnapshot()
+    if (n.value !== expected)
+      throw new Error(`Expected Craft node "${this.testId}" value "${expected}", got "${n.value ?? ''}".`)
+    return this
+  }
+
+  assertLabel(expected: string): this {
+    const n = this.requireSnapshot()
+    if (n.label !== expected)
+      throw new Error(`Expected Craft node "${this.testId}" label "${expected}", got "${n.label ?? ''}".`)
+    return this
+  }
+
+  assertPaneSizes(expected: number[], tolerance: number = 2): this {
+    const n = this.requireSnapshot()
+    const actual = n.paneSizes ?? []
+    if (actual.length !== expected.length)
+      throw new Error(`Expected SplitView "${this.testId}" to have ${expected.length} panes, got ${actual.length}.`)
+    for (let i = 0; i < expected.length; i++) {
+      if (Math.abs(actual[i] - expected[i]) > tolerance)
+        throw new Error(`Expected SplitView "${this.testId}" pane[${i}] ≈ ${expected[i]} (±${tolerance}), got ${actual[i]}.`)
     }
-    catch {}
+    return this
+  }
+
+  assertNoOverlapWith(other: string | CraftNodeHandle): this {
+    const a = this.requireSnapshot()
+    const otherId = typeof other === 'string' ? other : other.testId
+    const b = this.app.node(otherId, this.windowName)
+    if (!b)
+      throw new Error(`Cannot check overlap: node "${otherId}" not found in window "${this.windowName}".`)
+    if (rectsOverlap(a.frame, b.frame))
+      throw new Error(`Craft node "${this.testId}" (${JSON.stringify(a.frame)}) overlaps with "${otherId}" (${JSON.stringify(b.frame)}).`)
+    return this
+  }
+
+  assertWithinWindowBounds(maxWidth?: number): this {
+    const n = this.requireSnapshot()
+    const win = this.app.window(this.windowName)
+    const widthLimit = maxWidth ?? win?.viewportWidth
+    if (widthLimit !== undefined && n.frame[0] + n.frame[2] > widthLimit + 1)
+      throw new Error(`Craft node "${this.testId}" right edge (${n.frame[0] + n.frame[2]}) exceeds viewport width (${widthLimit}).`)
+    return this
   }
 }
 
-/**
- * Fluent controller for a live Craft native macOS application driven through
- * Craft's `CRAFT_TEST_DRIVER` (`--test-dir` / `CRAFT_TEST_DIR`).
- */
-export class CraftApp {
+export class CraftWindowHandle {
+  private readonly app: CraftApp
+  readonly name: string
+
+  constructor(app: CraftApp, name: string = 'main') {
+    this.app = app
+    this.name = name
+  }
+
+  snapshot(): CraftWindowSnapshot | null {
+    return this.app.window(this.name)
+  }
+
+  node(testId: string): CraftNodeHandle {
+    return new CraftNodeHandle(this.app, testId, this.name)
+  }
+
+  nodesByType(type: string): CraftNodeHandle[] {
+    return this.app.nodes(this.name).filter(n => n.type === type).map(n => new CraftNodeHandle(this.app, n.id, this.name))
+  }
+
+  getByText(text: string): CraftNodeHandle {
+    const needle = text.toLowerCase()
+    const hit = this.app.nodes(this.name).find((n) => {
+      const combined = `${n.value ?? ''} ${n.label ?? ''}`.toLowerCase()
+      return combined.includes(needle)
+    })
+    if (!hit)
+      throw new Error(`No Craft node with text "${text}" found in window "${this.name}".`)
+    return new CraftNodeHandle(this.app, hit.id, this.name)
+  }
+
+  assertSee(text: string): this {
+    this.app.assertSee(text, this.name)
+    return this
+  }
+
+  assertDontSee(text: string): this {
+    this.app.assertDontSee(text, this.name)
+    return this
+  }
+
+  assertNoErrors(): this {
+    const win = this.snapshot()
+    if (!win)
+      throw new Error(`Craft window "${this.name}" not found.`)
+    if (win.errors.length > 0)
+      throw new Error(`Craft window "${this.name}" reported errors:\n  ${win.errors.join('\n  ')}`)
+    return this
+  }
+
+  async resize(width: number, height: number): Promise<this> {
+    await this.app.resize(width, height, this.name)
+    return this
+  }
+
+  async screenshot(destPath?: string): Promise<string> {
+    return this.app.screenshot(destPath, this.name)
+  }
+
+  async assertScreenshot(name: string, options: VisualSnapshotOptions = {}): Promise<VisualSnapshotResult> {
+    const capturedPath = await this.screenshot()
+    const bytes = new Uint8Array(fs.readFileSync(capturedPath))
+    return assertVisualSnapshot(bytes, name, options)
+  }
+}
+
+// =============================================================================
+// CraftApp Controller (Instant Crash Detection + AsyncDisposable)
+// =============================================================================
+
+export class CraftApp implements AsyncDisposable {
   private proc: Subprocess | null
   private readonly dir: string
   private readonly ownsDir: boolean
   private readonly defaultTimeout: number
   private readonly requireSession: boolean
+  private readonly launchedAt: number
+  private readyDurationMs: number | null = null
   private actionSeq = 0
   private closed = false
+  private exitedCode: number | null = null
   private stderrChunks: string[] = []
   private stdoutChunks: string[] = []
 
@@ -161,6 +361,11 @@ export class CraftApp {
     this.ownsDir = options.ownsDir
     this.defaultTimeout = options.timeout
     this.requireSession = options.requireSession
+    this.launchedAt = performance.now()
+
+    void options.proc.exited.then((code) => {
+      this.exitedCode = code
+    }).catch(() => {})
 
     if (options.proc.stderr && typeof options.proc.stderr !== 'number') {
       void new Response(options.proc.stderr).text().then((text) => {
@@ -176,12 +381,14 @@ export class CraftApp {
     }
   }
 
-  /** Directory used to exchange state snapshots and actions with Craft's test driver. */
   get testDir(): string {
     return this.dir
   }
 
-  /** Collected stdout and stderr from the app process for failure diagnostics. */
+  get coldStartMs(): number | null {
+    return this.readyDurationMs
+  }
+
   logs(): { stdout: string, stderr: string } {
     return {
       stdout: this.stdoutChunks.join(''),
@@ -189,7 +396,6 @@ export class CraftApp {
     }
   }
 
-  /** Read the latest `state.json` snapshot emitted by Craft's AppKit host, or null if not yet written. */
   snapshot(): CraftAppSnapshot | null {
     const stateFile = path.join(this.dir, 'state.json')
     if (!fs.existsSync(stateFile))
@@ -202,29 +408,29 @@ export class CraftApp {
     }
   }
 
-  /** Return all windows in the current snapshot. */
   windows(): CraftWindowSnapshot[] {
     return this.snapshot()?.windows ?? []
   }
 
-  /** Return a specific window by name (defaults to `'main'`). */
-  window(name = 'main'): CraftWindowSnapshot | null {
+  window(name: string = 'main'): CraftWindowSnapshot | null {
     const list = this.windows()
     return list.find(w => w.name === name) ?? list[0] ?? null
   }
 
-  /** Return all native nodes in the given window (defaults to `'main'`). */
-  nodes(windowName = 'main'): CraftNodeSnapshot[] {
+  /** Return a fluent `CraftWindowHandle` for scoped node locators and actions. */
+  win(name: string = 'main'): CraftWindowHandle {
+    return new CraftWindowHandle(this, name)
+  }
+
+  nodes(windowName: string = 'main'): CraftNodeSnapshot[] {
     return this.window(windowName)?.nodes ?? []
   }
 
-  /** Find a single node by its `testID` (or internal Craft node id). */
-  node(testId: string, windowName = 'main'): CraftNodeSnapshot | null {
+  node(testId: string, windowName: string = 'main'): CraftNodeSnapshot | null {
     return this.nodes(windowName).find(n => n.id === testId) ?? null
   }
 
-  /** Collect all visible text strings rendered inside a window. */
-  visibleTexts(windowName = 'main'): string[] {
+  visibleTexts(windowName: string = 'main'): string[] {
     const out: string[] = []
     for (const n of this.nodes(windowName)) {
       if (!n.visible)
@@ -237,7 +443,6 @@ export class CraftApp {
     return out
   }
 
-  /** Poll until `predicate(snapshot)` returns true or throw a rich diagnostic timeout error. */
   async waitUntil(
     predicate: (snap: CraftAppSnapshot) => boolean,
     description: string,
@@ -246,10 +451,16 @@ export class CraftApp {
     const deadline = Date.now() + timeoutMs
     let lastSnap: CraftAppSnapshot | null = null
     while (Date.now() < deadline) {
+      if (this.exitedCode !== null && !this.closed) {
+        const logs = this.logs()
+        throw new Error(
+          `Craft app exited prematurely with code ${this.exitedCode} while waiting for: ${description}${logs.stderr ? `\nStderr: ${logs.stderr.slice(-1000)}` : ''}`,
+        )
+      }
       lastSnap = this.snapshot()
       if (lastSnap && predicate(lastSnap))
         return lastSnap
-      await sleep(60)
+      await sleep(40)
     }
     const summary = lastSnap
       ? JSON.stringify({
@@ -272,7 +483,6 @@ export class CraftApp {
     )
   }
 
-  /** Wait until Craft's main window is shown, hydrated, and (when required) session-authorized. */
   async waitForReady(timeoutMs: number = this.defaultTimeout): Promise<this> {
     const snap = await this.waitUntil((s) => {
       if (s.sessionFailure)
@@ -285,13 +495,12 @@ export class CraftApp {
       return true
     }, 'main window ready and native session authorized', timeoutMs)
 
-    if (snap.sessionFailure) {
+    if (snap.sessionFailure)
       throw new Error(`Craft native session failed on startup: ${snap.sessionFailure}`)
-    }
+    this.readyDurationMs = performance.now() - this.launchedAt
     return this
   }
 
-  /** Send an atomic test-driver action JSON and wait for Craft's matching `result-<n>.json`. */
   async sendAction(payload: Record<string, unknown>, timeoutMs: number = this.defaultTimeout): Promise<CraftActionResult> {
     const seq = ++this.actionSeq
     const actionFile = path.join(this.dir, `action-${String(seq).padStart(4, '0')}.json`)
@@ -300,70 +509,67 @@ export class CraftApp {
 
     const deadline = Date.now() + timeoutMs
     while (Date.now() < deadline) {
+      if (this.exitedCode !== null && payload.action !== 'quit')
+        throw new Error(`Craft app exited (code ${this.exitedCode}) before answering action ${JSON.stringify(payload)}`)
       if (fs.existsSync(resultFile)) {
         try {
-          const parsed = JSON.parse(fs.readFileSync(resultFile, 'utf8')) as CraftActionResult
-          return parsed
+          return JSON.parse(fs.readFileSync(resultFile, 'utf8')) as CraftActionResult
         }
-        catch {
-          // Wait one tick for atomic write to settle
-        }
+        catch {}
       }
-      await sleep(40)
+      await sleep(30)
     }
     throw new Error(`Timed out after ${timeoutMs}ms waiting for Craft action result (${JSON.stringify(payload)})`)
   }
 
   private async runAction(payload: Record<string, unknown>, label: string): Promise<CraftActionResult> {
     const res = await this.sendAction(payload)
-    if (!res.ok) {
+    if (!res.ok)
       throw new Error(`Craft action "${label}" failed: ${res.error || 'unknown error'}`)
-    }
     return res
   }
 
-  async press(target: string, windowName = 'main'): Promise<this> {
+  async press(target: string, windowName: string = 'main'): Promise<this> {
     await this.runAction({ action: 'press', target, window: windowName }, `press(${target})`)
     return this
   }
 
-  async click(target: string, windowName = 'main'): Promise<this> {
+  async click(target: string, windowName: string = 'main'): Promise<this> {
     await this.runAction({ action: 'click', target, window: windowName }, `click(${target})`)
     return this
   }
 
-  async fill(target: string, value: string, windowName = 'main'): Promise<this> {
+  async fill(target: string, value: string, windowName: string = 'main'): Promise<this> {
     await this.runAction({ action: 'fill', target, value, window: windowName }, `fill(${target})`)
     return this
   }
 
-  async type(target: string, text: string, windowName = 'main'): Promise<this> {
+  async type(target: string, text: string, windowName: string = 'main'): Promise<this> {
     await this.runAction({ action: 'type', target, text, window: windowName }, `type(${target})`)
     return this
   }
 
-  async submit(target: string, text = '', windowName = 'main'): Promise<this> {
+  async submit(target: string, text: string = '', windowName: string = 'main'): Promise<this> {
     await this.runAction({ action: 'submit', target, text, window: windowName }, `submit(${target})`)
     return this
   }
 
-  async key(target: string, keyName: string, windowName = 'main'): Promise<this> {
+  async key(target: string, keyName: string, windowName: string = 'main'): Promise<this> {
     await this.runAction({ action: 'key', target, value: keyName, window: windowName }, `key(${target}, ${keyName})`)
     return this
   }
 
-  async pick(target: string, value: string, windowName = 'main'): Promise<this> {
+  async pick(target: string, value: string, windowName: string = 'main'): Promise<this> {
     await this.runAction({ action: 'pick', target, value, window: windowName }, `pick(${target}, ${value})`)
     return this
   }
 
-  async hover(target: string, hovered = true, windowName = 'main'): Promise<this> {
+  async hover(target: string, hovered: boolean = true, windowName: string = 'main'): Promise<this> {
     await this.runAction({ action: 'hover', target, value: hovered, window: windowName }, `hover(${target})`)
     return this
   }
 
-  /** Programmatically drag a `SplitView` divider to `position` (points) and return updated pane sizes. */
-  async dragSplit(target: string, position: number, divider = 0, windowName = 'main'): Promise<number[]> {
+  async dragSplit(target: string, position: number, divider: number = 0, windowName: string = 'main'): Promise<number[]> {
     const res = await this.runAction(
       { action: 'split', target, position, divider, window: windowName },
       `dragSplit(${target}, ${position})`,
@@ -376,7 +582,12 @@ export class CraftApp {
     return this
   }
 
-  async resize(width: number, height: number, windowName = 'main'): Promise<this> {
+  async pressShortcut(accelerator: string, windowName: string = 'main'): Promise<this> {
+    await this.runAction({ action: 'shortcut', value: accelerator, window: windowName }, `pressShortcut(${accelerator})`)
+    return this
+  }
+
+  async resize(width: number, height: number, windowName: string = 'main'): Promise<this> {
     await this.runAction({ action: 'resize', width, height, window: windowName }, `resize(${width}x${height})`)
     return this
   }
@@ -391,7 +602,7 @@ export class CraftApp {
     return this
   }
 
-  async screenshot(destPath?: string, windowName = 'main'): Promise<string> {
+  async screenshot(destPath?: string, windowName: string = 'main'): Promise<string> {
     const res = await this.runAction({ action: 'screenshot', window: windowName }, 'screenshot')
     const captured = res.path || ''
     if (!captured || !fs.existsSync(captured))
@@ -402,6 +613,19 @@ export class CraftApp {
       return path.resolve(destPath)
     }
     return captured
+  }
+
+  async saveEvidence(outputDir: string): Promise<string> {
+    const dir = path.resolve(outputDir)
+    fs.mkdirSync(dir, { recursive: true })
+    const snap = this.snapshot()
+    if (snap)
+      fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify(snap, null, 2))
+    const logs = this.logs()
+    fs.writeFileSync(path.join(dir, 'stdout.log'), logs.stdout)
+    fs.writeFileSync(path.join(dir, 'stderr.log'), logs.stderr)
+    await this.screenshot(path.join(dir, 'screenshot.png')).catch(() => {})
+    return dir
   }
 
   async waitForNode(testId: string, options: { windowName?: string, timeout?: number } = {}): Promise<CraftNodeSnapshot> {
@@ -423,8 +647,7 @@ export class CraftApp {
       return w.nodes.some((n) => {
         if (!n.visible)
           return false
-        const val = `${n.value ?? ''} ${n.label ?? ''}`.toLowerCase()
-        return val.includes(needle)
+        return `${n.value ?? ''} ${n.label ?? ''}`.toLowerCase().includes(needle)
       })
     }, `visible text containing "${text}"`, options.timeout ?? this.defaultTimeout)
     return this
@@ -475,28 +698,26 @@ export class CraftApp {
     return this
   }
 
-  assertVisible(testId: string, windowName = 'main'): this {
+  assertVisible(testId: string, windowName: string = 'main'): this {
     const n = this.node(testId, windowName)
     if (!n || !n.visible)
       throw new Error(`Expected node "${testId}" to be visible in window "${windowName}".`)
     return this
   }
 
-  assertSee(text: string, windowName = 'main'): this {
+  assertSee(text: string, windowName: string = 'main'): this {
     const needle = text.toLowerCase()
     const texts = this.visibleTexts(windowName)
-    if (!texts.some(t => t.toLowerCase().includes(needle))) {
+    if (!texts.some(t => t.toLowerCase().includes(needle)))
       throw new Error(`Expected to see "${text}" in window "${windowName}". Visible texts: ${texts.slice(0, 20).join(' | ')}`)
-    }
     return this
   }
 
-  assertDontSee(text: string, windowName = 'main'): this {
+  assertDontSee(text: string, windowName: string = 'main'): this {
     const needle = text.toLowerCase()
     const texts = this.visibleTexts(windowName)
-    if (texts.some(t => t.toLowerCase().includes(needle))) {
+    if (texts.some(t => t.toLowerCase().includes(needle)))
       throw new Error(`Did not expect to see "${text}" in window "${windowName}".`)
-    }
     return this
   }
 
@@ -507,9 +728,24 @@ export class CraftApp {
     return this
   }
 
+  assertActivationPolicy(expected: string): this {
+    const actual = this.snapshot()?.activationPolicy
+    if (actual !== expected)
+      throw new Error(`Expected Craft activationPolicy "${expected}", got "${actual ?? 'unset'}".`)
+    return this
+  }
+
+  assertColdStartUnder(maxMs: number): this {
+    if (this.readyDurationMs === null)
+      throw new Error('Call waitForReady() before assertColdStartUnder().')
+    if (this.readyDurationMs > maxMs)
+      throw new Error(`Craft cold start took ${this.readyDurationMs.toFixed(1)}ms (budget: ${maxMs}ms).`)
+    return this
+  }
+
   async quit(): Promise<void> {
     try {
-      await this.sendAction({ action: 'quit' }, 800)
+      await this.sendAction({ action: 'quit' }, 600)
     }
     catch {}
   }
@@ -520,19 +756,7 @@ export class CraftApp {
     this.closed = true
     if (this.proc) {
       await this.quit()
-      const exited = await Promise.race([
-        this.proc.exited.then(() => true),
-        sleep(800).then(() => false),
-      ])
-      if (!exited) {
-        killProcessTree(this.proc.pid, 'SIGTERM')
-        const exitedTerm = await Promise.race([
-          this.proc.exited.then(() => true),
-          sleep(600).then(() => false),
-        ])
-        if (!exitedTerm)
-          killProcessTree(this.proc.pid, 'SIGKILL')
-      }
+      await terminateSubprocess(this.proc, 800)
       this.proc = null
     }
     if (this.ownsDir) {
@@ -542,13 +766,17 @@ export class CraftApp {
       catch {}
     }
   }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.close()
+  }
 }
 
-/**
- * Authenticated HTTP client for testing a packaged Craft/Home local desktop agent
- * (including its `/native/session` launch-token handshake and `/__desktop/*` routes).
- */
-export class CraftAgentSession {
+// =============================================================================
+// CraftAgentSession (Packaged Local Desktop Agent)
+// =============================================================================
+
+export class CraftAgentSession implements AsyncDisposable {
   readonly baseUrl: string
   readonly launchToken: string
   readonly cookie: string
@@ -575,10 +803,7 @@ export class CraftAgentSession {
       headers.set('Cookie', this.cookie)
     if (!headers.has('Accept'))
       headers.set('Accept', 'application/json')
-    return fetch(`${this.baseUrl}${pathname.startsWith('/') ? pathname : `/${pathname}`}`, {
-      ...init,
-      headers,
-    })
+    return fetch(`${this.baseUrl}${pathname.startsWith('/') ? pathname : `/${pathname}`}`, { ...init, headers })
   }
 
   async get<T = any>(pathname: string): Promise<{ status: number, body: T, response: Response }> {
@@ -597,7 +822,7 @@ export class CraftAgentSession {
     return { status: response.status, body, response }
   }
 
-  async assertStatus(pathname: string, expectedStatus = 200): Promise<this> {
+  async assertStatus(pathname: string, expectedStatus: number = 200): Promise<this> {
     const res = await this.fetch(pathname)
     if (res.status !== expectedStatus)
       throw new Error(`Expected GET ${pathname} to return HTTP ${expectedStatus}, got ${res.status}.`)
@@ -613,13 +838,7 @@ export class CraftAgentSession {
 
   async close(): Promise<void> {
     if (this.proc) {
-      killProcessTree(this.proc.pid, 'SIGTERM')
-      const exited = await Promise.race([
-        this.proc.exited.then(() => true),
-        sleep(1500).then(() => false),
-      ])
-      if (!exited)
-        killProcessTree(this.proc.pid, 'SIGKILL')
+      await terminateSubprocess(this.proc, 1200)
       this.proc = null
     }
     try {
@@ -627,10 +846,344 @@ export class CraftAgentSession {
     }
     catch {}
   }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.close()
+  }
 }
 
-export const craft = {
-  /** Launch a real Craft native macOS app with `CRAFT_TEST_DRIVER` enabled. */
+// =============================================================================
+// In-Memory `window.craft.*` Bridge Mock (Fast SDK & Hybrid Unit Tests)
+// =============================================================================
+
+export interface CraftBridgeCall {
+  method: string
+  args: unknown[]
+  timestamp: number
+}
+
+export interface CraftBridgeMock extends Disposable {
+  readonly platform: 'macos' | 'linux' | 'windows' | 'ios' | 'android'
+  readonly bridge: Record<string, any>
+  readonly calls: CraftBridgeCall[]
+  dialogs: {
+    onOpen: (fn: (opts?: unknown) => string[] | null) => void
+    onSave: (fn: (opts?: unknown) => string | null) => void
+    onConfirm: (fn: (msg: string) => boolean) => void
+  }
+  clipboard: {
+    read: () => string
+    write: (text: string) => void
+  }
+  emit: (event: string, payload?: unknown) => void
+  assertCalled: (method: string, predicate?: (args: unknown[]) => boolean) => CraftBridgeMock
+  assertNotCalled: (method: string) => CraftBridgeMock
+  installOnGlobal: () => () => void
+  reset: () => void
+}
+
+export function createCraftBridgeMock(options: { platform?: 'macos' | 'linux' | 'windows' | 'ios' | 'android' } = {}): CraftBridgeMock {
+  const platform = options.platform ?? 'macos'
+  const calls: CraftBridgeCall[] = []
+  const listeners = new Map<string, Set<(payload: unknown) => void>>()
+  let clipboardText = ''
+  let openHandler: (opts?: unknown) => string[] | null = () => []
+  let saveHandler: (opts?: unknown) => string | null = () => null
+  let confirmHandler: (msg: string) => boolean = () => true
+  let currentMenu: unknown[] = []
+  let uninstallGlobal: (() => void) | null = null
+
+  const record = (method: string, args: unknown[]): void => {
+    calls.push({ method, args, timestamp: Date.now() })
+  }
+
+  const on = (event: string, cb: (payload: unknown) => void): (() => void) => {
+    if (!listeners.has(event))
+      listeners.set(event, new Set())
+    listeners.get(event)!.add(cb)
+    return () => listeners.get(event)?.delete(cb)
+  }
+
+  const emit = (event: string, payload?: unknown): void => {
+    for (const cb of listeners.get(event) ?? [])
+      cb(payload)
+  }
+
+  const bridge: Record<string, any> = {
+    platform,
+    menu: {
+      set: async (items: unknown[]) => {
+        record('menu.set', [items])
+        currentMenu = items
+      },
+      get: () => currentMenu,
+      onAction: (cb: (detail: unknown) => void) => on('menu:action', cb),
+    },
+    tray: {
+      setTitle: async (title: string) => { record('tray.setTitle', [title]) },
+      setTooltip: async (tooltip: string) => { record('tray.setTooltip', [tooltip]) },
+      setMenu: async (items: unknown[]) => { record('tray.setMenu', [items]) },
+      onClick: (cb: () => void) => on('tray:click', cb),
+    },
+    dialog: {
+      showOpenDialog: async (opts?: unknown) => {
+        record('dialog.showOpenDialog', [opts])
+        return openHandler(opts)
+      },
+      showSaveDialog: async (opts?: unknown) => {
+        record('dialog.showSaveDialog', [opts])
+        return saveHandler(opts)
+      },
+      showAlert: async (msg: string) => { record('dialog.showAlert', [msg]) },
+      showConfirm: async (msg: string) => {
+        record('dialog.showConfirm', [msg])
+        return confirmHandler(msg)
+      },
+    },
+    clipboard: {
+      readText: async () => {
+        record('clipboard.readText', [])
+        return clipboardText
+      },
+      writeText: async (text: string) => {
+        record('clipboard.writeText', [text])
+        clipboardText = text
+      },
+    },
+    nativeUI: {
+      showContextMenu: async (items: unknown[]) => { record('nativeUI.showContextMenu', [items]) },
+      onContextMenuAction: (cb: (detail: unknown) => void) => on('contextMenu:action', cb),
+    },
+    deepLink: {
+      onUrl: (cb: (url: string) => void) => on('deepLink:url', cb as (p: unknown) => void),
+    },
+    shortcuts: {
+      register: async (accel: string, cb: () => void) => {
+        record('shortcuts.register', [accel])
+        return on(`shortcut:${accel}`, cb)
+      },
+    },
+    haptics: {
+      impact: async (style: string = 'medium') => { record('haptics.impact', [style]) },
+      notification: async (type: string = 'success') => { record('haptics.notification', [type]) },
+    },
+    notifications: {
+      send: async (payload: unknown) => { record('notifications.send', [payload]) },
+    },
+    app: {
+      relaunch: async () => { record('app.relaunch', []) },
+      quit: async () => { record('app.quit', []) },
+      onSecondInstance: (cb: (args: string[]) => void) => on('app:secondInstance', cb as (p: unknown) => void),
+    },
+    onFileDrop: (cb: (files: string[]) => void) => on('fileDrop', cb as (p: unknown) => void),
+  }
+
+  const mockObj: CraftBridgeMock = {
+    platform,
+    bridge,
+    calls,
+    dialogs: {
+      onOpen: (fn) => { openHandler = fn },
+      onSave: (fn) => { saveHandler = fn },
+      onConfirm: (fn) => { confirmHandler = fn },
+    },
+    clipboard: {
+      read: () => clipboardText,
+      write: (t: string) => { clipboardText = t },
+    },
+    emit,
+    assertCalled(method: string, predicate?: (args: unknown[]) => boolean) {
+      const matching = calls.filter(c => c.method === method)
+      const ok = predicate ? matching.some(c => predicate(c.args)) : matching.length > 0
+      if (!ok)
+        throw new Error(`Expected Craft bridge method "${method}" to be called. Recorded: [${calls.map(c => c.method).join(', ')}]`)
+      return mockObj
+    },
+    assertNotCalled(method: string) {
+      if (calls.some(c => c.method === method))
+        throw new Error(`Expected Craft bridge method "${method}" NOT to be called.`)
+      return mockObj
+    },
+    installOnGlobal() {
+      const g = globalThis as Record<string, any>
+      const hadWindow = 'window' in g
+      const prevWindow = g.window
+      const prevCraft = g.window?.craft
+      if (!g.window)
+        g.window = {}
+      g.window.craft = bridge
+      uninstallGlobal = () => {
+        if (!hadWindow)
+          delete g.window
+        else if (prevCraft === undefined)
+          delete prevWindow.craft
+        else
+          prevWindow.craft = prevCraft
+      }
+      return uninstallGlobal
+    },
+    reset() {
+      calls.length = 0
+      listeners.clear()
+      clipboardText = ''
+      currentMenu = []
+    },
+    [Symbol.dispose]() {
+      uninstallGlobal?.()
+      mockObj.reset()
+    },
+  }
+
+  return mockObj
+}
+
+// =============================================================================
+// Packaging & Mobile Evidence Helpers (Symlink-Safe Bundle Hashing + No Silent Skips)
+// =============================================================================
+
+function* walkBundleEntries(dir: string, prefix: string = ''): Generator<{ relativePath: string, absolutePath: string }> {
+  for (const name of fs.readdirSync(dir).sort()) {
+    const abs = path.join(dir, name)
+    const rel = prefix ? `${prefix}/${name}` : name
+    if (fs.lstatSync(abs).isDirectory())
+      yield* walkBundleEntries(abs, rel)
+    else
+      yield { relativePath: rel, absolutePath: abs }
+  }
+}
+
+export interface CraftMobileLegOutcome {
+  name: string
+  status: 'passed' | 'failed'
+  failures: string[]
+  durationMs?: number
+  screenshotPath?: string
+  logPath?: string
+}
+
+export interface CraftMobileEvidenceReport {
+  schemaVersion: 1
+  generatedAt: string
+  platform: 'ios' | 'android'
+  status: 'passed' | 'failed'
+  legs: CraftMobileLegOutcome[]
+  error?: string
+}
+
+export interface CraftPackagingHelpers {
+  hashArtifact: (artifactPath: string) => { sha256: string, kind: 'file' | 'tree' }
+  assertBinarySizeUnder: (artifactPath: string, budget: number | string) => number
+  assertMacBundleValid: (appBundlePath: string) => { executable: string, bundleId?: string }
+}
+
+export interface CraftMobileHelpers {
+  buildEvidenceReport: (platform: 'ios' | 'android', legs: CraftMobileLegOutcome[], writePath?: string) => CraftMobileEvidenceReport
+}
+
+export const craftPackaging: CraftPackagingHelpers = {
+  hashArtifact(artifactPath: string): { sha256: string, kind: 'file' | 'tree' } {
+    const resolved = path.resolve(artifactPath)
+    if (!fs.existsSync(resolved))
+      throw new Error(`Craft artifact not found: ${resolved}`)
+    if (!fs.lstatSync(resolved).isDirectory())
+      return { sha256: createHash('sha256').update(fs.readFileSync(resolved)).digest('hex'), kind: 'file' }
+
+    const hash = createHash('sha256')
+    for (const { relativePath, absolutePath } of walkBundleEntries(resolved)) {
+      const stats = fs.lstatSync(absolutePath)
+      hash.update(relativePath)
+      if (stats.isSymbolicLink()) {
+        hash.update('\u0002')
+        hash.update(fs.readlinkSync(absolutePath))
+      }
+      else {
+        hash.update(stats.mode & 0o111 ? '\u0001' : '\u0000')
+        hash.update(fs.readFileSync(absolutePath))
+      }
+    }
+    return { sha256: hash.digest('hex'), kind: 'tree' }
+  },
+
+  assertBinarySizeUnder(artifactPath: string, budget: number | string): number {
+    const resolved = path.resolve(artifactPath)
+    const maxBytes = parseByteSize(budget)
+    let total = 0
+    if (fs.lstatSync(resolved).isDirectory()) {
+      for (const { absolutePath } of walkBundleEntries(resolved)) {
+        const st = fs.lstatSync(absolutePath)
+        if (!st.isSymbolicLink())
+          total += st.size
+      }
+    }
+    else {
+      total = fs.lstatSync(resolved).size
+    }
+    if (total > maxBytes)
+      throw new Error(`Craft artifact "${resolved}" size (${total} bytes) exceeded budget (${maxBytes} bytes).`)
+    return total
+  },
+
+  assertMacBundleValid(appBundlePath: string): { executable: string, bundleId?: string } {
+    const resolved = path.resolve(appBundlePath)
+    const plistPath = path.join(resolved, 'Contents/Info.plist')
+    if (!fs.existsSync(plistPath))
+      throw new Error(`Invalid macOS .app bundle (missing Info.plist): ${resolved}`)
+    const plist = fs.readFileSync(plistPath, 'utf8')
+    const exeName = plist.match(/<key>CFBundleExecutable<\/key>\s*<string>([^<]+)<\/string>/)?.[1]?.trim()
+    const bundleId = plist.match(/<key>CFBundleIdentifier<\/key>\s*<string>([^<]+)<\/string>/)?.[1]?.trim()
+    if (!exeName)
+      throw new Error(`Info.plist missing CFBundleExecutable in ${resolved}`)
+    const exePath = path.join(resolved, 'Contents/MacOS', exeName)
+    if (!fs.existsSync(exePath))
+      throw new Error(`macOS .app executable missing: ${exePath}`)
+    return { executable: exePath, bundleId }
+  },
+}
+
+export const craftMobile: CraftMobileHelpers = {
+  buildEvidenceReport(platform: 'ios' | 'android', legs: CraftMobileLegOutcome[], writePath?: string): CraftMobileEvidenceReport {
+    let error: string | undefined
+    if (legs.length === 0)
+      error = 'No mobile E2E legs executed (empty runs are treated as failures).'
+    const failed = legs.filter(l => l.status === 'failed')
+    if (!error && failed.length > 0)
+      error = failed.map(l => `${l.name}: ${l.failures.join('; ')}`).join('\n')
+
+    const report: CraftMobileEvidenceReport = {
+      schemaVersion: 1,
+      generatedAt: new Date().toISOString(),
+      platform,
+      status: error ? 'failed' : 'passed',
+      legs,
+      ...(error ? { error } : {}),
+    }
+
+    if (writePath) {
+      fs.mkdirSync(path.dirname(path.resolve(writePath)), { recursive: true })
+      fs.writeFileSync(path.resolve(writePath), `${JSON.stringify(report, null, 2)}\n`)
+    }
+
+    if (error)
+      throw new Error(`Craft ${platform} E2E failed:\n${error}`)
+
+    return report
+  },
+}
+
+// =============================================================================
+// Public `craft` Driver Facade (Explicit Interface for `isolatedDeclarations`)
+// =============================================================================
+
+export interface CraftDriver {
+  launch: (options: CraftLaunchOptions) => Promise<CraftApp>
+  withApp: <T>(options: CraftLaunchOptions, fn: (app: CraftApp) => Promise<T>) => Promise<T>
+  probeAgent: (options: CraftAgentProbeOptions) => Promise<CraftAgentSession>
+  mockBridge: (options?: { platform?: 'macos' | 'linux' | 'windows' | 'ios' | 'android' }) => CraftBridgeMock
+  packaging: CraftPackagingHelpers
+  mobile: CraftMobileHelpers
+}
+
+export const craft: CraftDriver = {
   async launch(options: CraftLaunchOptions): Promise<CraftApp> {
     const exe = resolveExecutable(options.appPath, options.executable)
     if (!fs.existsSync(exe))
@@ -660,133 +1213,122 @@ export const craft = {
     })
   },
 
-  /** Launch a Craft app, run `fn(app)`, and guarantee full process cleanup in `finally`. */
   async withApp<T>(options: CraftLaunchOptions, fn: (app: CraftApp) => Promise<T>): Promise<T> {
-    const app = await craft.launch(options)
-    try {
-      await app.waitForReady()
-      return await fn(app)
-    }
-    finally {
-      await app.close()
-    }
+    await using app = await craft.launch(options)
+    await app.waitForReady()
+    return await fn(app)
   },
 
-  /**
-   * Boot a packaged `.app`'s local Home/Stacks desktop agent with a lightweight
-   * probe host, verify the `/native/session` launch-token handshake (403 without
-   * token, 200 + HttpOnly Set-Cookie with token), and return an authenticated
-   * `CraftAgentSession` for testing `/__desktop/*` endpoints.
-   */
   async probeAgent(options: CraftAgentProbeOptions): Promise<CraftAgentSession> {
     const exe = resolveExecutable(options.appPath, options.executable)
     if (!fs.existsSync(exe))
       throw new Error(`Craft agent executable not found: ${exe}`)
 
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'besting-craft-agent-'))
-    const readyFile = path.join(tempDir, 'ready.json')
-    const dataDir = path.join(tempDir, 'data')
-    fs.mkdirSync(dataDir, { recursive: true })
+    let proc: Subprocess | null = null
 
-    const probeHost = path.join(tempDir, 'probe-host.sh')
-    fs.writeFileSync(probeHost, [
-      '#!/bin/sh',
-      'API_URL=""',
-      'PREV=""',
-      'for a in "$@"; do',
-      '  if [ "$PREV" = "--api-url" ]; then API_URL="$a"; fi',
-      '  PREV="$a"',
-      'done',
-      `printf '{"apiUrl":"%s","launchToken":"%s"}\n' "$API_URL" "$STACKS_DESKTOP_LAUNCH_TOKEN" > "${readyFile}"`,
-      'while true; do sleep 1; done',
-      '',
-    ].join('\n'), { mode: 0o755 })
+    try {
+      const readyFile = path.join(tempDir, 'ready.json')
+      const dataDir = path.join(tempDir, 'data')
+      fs.mkdirSync(dataDir, { recursive: true })
 
-    const bundleRes = options.appPath.endsWith('.app')
-      ? path.join(path.resolve(options.appPath), 'Contents/Resources/native-screen.js')
-      : path.join(tempDir, 'dummy-screen.js')
-    if (!fs.existsSync(bundleRes))
-      fs.writeFileSync(bundleRes, '// stub\n')
+      const probeHost = path.join(tempDir, 'probe-host.sh')
+      fs.writeFileSync(probeHost, [
+        '#!/bin/sh',
+        'API_URL=""',
+        'PREV=""',
+        'for a in "$@"; do',
+        '  if [ "$PREV" = "--api-url" ]; then API_URL="$a"; fi',
+        '  PREV="$a"',
+        'done',
+        `printf '{"apiUrl":"%s","launchToken":"%s"}\\n' "$API_URL" "$STACKS_DESKTOP_LAUNCH_TOKEN" > "${readyFile}"`,
+        'while true; do sleep 1; done',
+        '',
+      ].join('\n'), { mode: 0o755 })
 
-    const portProbe = Bun.serve({ hostname: '127.0.0.1', port: options.port ?? 0, fetch: () => new Response('') })
-    const port = portProbe.port ?? 47931
-    portProbe.stop(true)
+      const bundleRes = options.appPath.endsWith('.app')
+        ? path.join(path.resolve(options.appPath), 'Contents/Resources/native-screen.js')
+        : path.join(tempDir, 'dummy-screen.js')
+      if (!fs.existsSync(bundleRes))
+        fs.writeFileSync(bundleRes, '// stub\n')
 
-    const manifestPath = path.join(tempDir, 'desktop-agent.json')
-    fs.writeFileSync(manifestPath, JSON.stringify({
-      appName: `BestingProbe-${process.pid}-${Date.now().toString(36)}`,
-      bundleId: 'org.besting.probe',
-      version: '1.0.0',
-      host: probeHost,
-      nativeBundle: bundleRes,
-      hostArguments: ['--title', 'BestingProbe'],
-      port,
-      appRoutes: false,
-    }, null, 2))
+      const port = options.port ?? allocatePort()
+      const manifestPath = path.join(tempDir, 'desktop-agent.json')
+      fs.writeFileSync(manifestPath, JSON.stringify({
+        appName: `BestingProbe-${process.pid}-${Date.now().toString(36)}`,
+        bundleId: 'org.besting.probe',
+        version: '1.0.0',
+        host: probeHost,
+        nativeBundle: bundleRes,
+        hostArguments: ['--title', 'BestingProbe'],
+        port,
+        appRoutes: false,
+      }, null, 2))
 
-    const proc = Bun.spawn([exe], {
-      stdout: 'pipe',
-      stderr: 'pipe',
-      env: {
-        ...process.env,
-        STACKS_DESKTOP_AGENT_MANIFEST: manifestPath,
-        STACKS_DESKTOP_DATA_DIR: dataDir,
-        ...(options.env ?? {}),
-      },
-    })
+      proc = Bun.spawn([exe], {
+        stdout: 'pipe',
+        stderr: 'pipe',
+        env: {
+          ...process.env,
+          STACKS_DESKTOP_AGENT_MANIFEST: manifestPath,
+          STACKS_DESKTOP_DATA_DIR: dataDir,
+          ...(options.env ?? {}),
+        },
+      })
 
-    const timeout = options.timeout ?? 15_000
-    const deadline = Date.now() + timeout
-    let ready: { apiUrl?: string, launchToken?: string } | null = null
-    while (Date.now() < deadline) {
-      if (fs.existsSync(readyFile)) {
-        try {
-          ready = JSON.parse(fs.readFileSync(readyFile, 'utf8'))
-          if (ready?.apiUrl && ready?.launchToken)
-            break
+      const timeout = options.timeout ?? 15_000
+      const deadline = Date.now() + timeout
+      let ready: { apiUrl?: string, launchToken?: string } | null = null
+      while (Date.now() < deadline) {
+        if (fs.existsSync(readyFile)) {
+          try {
+            ready = JSON.parse(fs.readFileSync(readyFile, 'utf8'))
+            if (ready?.apiUrl && ready?.launchToken)
+              break
+          }
+          catch {}
         }
-        catch {}
+        await sleep(50)
       }
-      await sleep(50)
-    }
 
-    if (!ready?.apiUrl || !ready?.launchToken) {
-      killProcessTree(proc.pid, 'SIGKILL')
-      fs.rmSync(tempDir, { recursive: true, force: true })
-      throw new Error(`Timed out after ${timeout}ms waiting for Craft agent to launch probe host.`)
-    }
+      if (!ready?.apiUrl || !ready?.launchToken)
+        throw new Error(`Timed out after ${timeout}ms waiting for Craft agent to launch probe host.`)
 
-    // 1. Verify unauthenticated /native/session is strictly rejected (403)
-    const unauth = await fetch(`${ready.apiUrl}/native/session`)
-    if (unauth.status !== 403) {
-      killProcessTree(proc.pid, 'SIGKILL')
-      fs.rmSync(tempDir, { recursive: true, force: true })
-      throw new Error(`Expected unauthenticated GET /native/session to return 403, got ${unauth.status}.`)
-    }
+      const unauth = await fetch(`${ready.apiUrl}/native/session`)
+      if (unauth.status !== 403)
+        throw new Error(`Expected unauthenticated GET /native/session to return 403, got ${unauth.status}.`)
 
-    // 2. Exchange the one-time launch token for the HttpOnly session cookie
-    const authRes = await fetch(`${ready.apiUrl}/native/session`, {
-      headers: { 'x-stacks-launch-token': ready.launchToken },
-    })
-    if (authRes.status !== 200) {
-      killProcessTree(proc.pid, 'SIGKILL')
-      fs.rmSync(tempDir, { recursive: true, force: true })
-      throw new Error(`Expected authenticated GET /native/session to return 200, got ${authRes.status}.`)
-    }
-    const rawCookie = authRes.headers.get('set-cookie') || ''
-    const cookie = rawCookie.split(';')[0]?.trim() || ''
-    if (!cookie) {
-      killProcessTree(proc.pid, 'SIGKILL')
-      fs.rmSync(tempDir, { recursive: true, force: true })
-      throw new Error('GET /native/session returned 200 without a Set-Cookie header.')
-    }
+      const authRes = await fetch(`${ready.apiUrl}/native/session`, {
+        headers: { 'x-stacks-launch-token': ready.launchToken },
+      })
+      if (authRes.status !== 200)
+        throw new Error(`Expected authenticated GET /native/session to return 200, got ${authRes.status}.`)
 
-    return new CraftAgentSession({
-      baseUrl: ready.apiUrl,
-      launchToken: ready.launchToken,
-      cookie,
-      proc,
-      cleanupDir: tempDir,
-    })
+      const rawCookie = authRes.headers.get('set-cookie') || ''
+      const cookie = rawCookie.split(';')[0]?.trim() || ''
+      if (!cookie)
+        throw new Error('GET /native/session returned 200 without a Set-Cookie header.')
+
+      return new CraftAgentSession({
+        baseUrl: ready.apiUrl,
+        launchToken: ready.launchToken,
+        cookie,
+        proc,
+        cleanupDir: tempDir,
+      })
+    }
+    catch (err) {
+      if (proc)
+        killProcessTree(proc.pid, 'SIGKILL')
+      try {
+        fs.rmSync(tempDir, { recursive: true, force: true })
+      }
+      catch {}
+      throw err
+    }
   },
+
+  mockBridge: createCraftBridgeMock,
+  packaging: craftPackaging,
+  mobile: craftMobile,
 }
