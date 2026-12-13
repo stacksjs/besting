@@ -41,7 +41,7 @@ export function loadConfig(config: Partial<BestingConfig> = {}): BestingConfig {
   }
 }
 
-const VALID_REPORTERS = new Set(['pretty', 'verbose', 'dots', 'json', 'junit', 'github-actions', 'html', 'ndjson'])
+const VALID_REPORTERS = new Set(['pretty', 'verbose', 'dots', 'json', 'junit', 'github-actions', 'github-summary', 'html', 'ndjson'])
 
 /**
  * Validate Besting configuration values and return human-readable error strings.

@@ -14,6 +14,7 @@ import { terminateSubprocess } from './process'
 
 export interface RunnerOptions {
   cwd?: string
+  configFile?: string
   patterns?: string[]
   filter?: string
   tag?: string
@@ -32,6 +33,7 @@ export interface RunnerOptions {
   timeout?: number
   reporter?: BestingReporter
   reportPath?: string
+  traceOut?: string
   changed?: boolean
   since?: string
   failedOnly?: boolean
@@ -270,6 +272,48 @@ export function formatJunitXml(summary: RunSummary): string {
   return `<?xml version="1.0" encoding="UTF-8"?>\n<testsuites tests="${summary.totalFiles}" failures="${summary.failedFiles}" time="${(summary.durationMs / 1000).toFixed(3)}">\n  <testsuite name="besting" tests="${summary.totalFiles}" failures="${summary.failedFiles}">\n${cases}\n  </testsuite>\n</testsuites>\n`
 }
 
+export function formatGithubSummary(summary: RunSummary): string {
+  const statusBadge = summary.passed ? 'PASSED' : 'FAILED'
+  const rows = [
+    `## Besting Test Summary — ${statusBadge}`,
+    '',
+    '| Metric | Value |',
+    '| :--- | :--- |',
+    `| Total Files | ${summary.totalFiles} |`,
+    `| Passed | ${summary.passedFiles} |`,
+    `| Failed | ${summary.failedFiles} |`,
+    `| Flaky | ${summary.flakyFiles ?? 0} |`,
+    `| Duration | ${(summary.durationMs / 1000).toFixed(2)}s |`,
+  ]
+  const failed = summary.files.filter(f => !f.passed)
+  if (failed.length > 0) {
+    rows.push('', '### Failed Files', '')
+    for (const f of failed)
+      rows.push(`- \`${f.file}\` (${Math.round(f.durationMs)}ms)`)
+  }
+  return `${rows.join('\n')}\n`
+}
+
+export function formatPerfettoTrace(summary: RunSummary): string {
+  let tsUs = 0
+  const traceEvents = summary.files.map((f, idx) => {
+    const durUs = Math.max(100, Math.round(f.durationMs * 1000))
+    const ev = {
+      name: f.file,
+      cat: f.passed ? 'test.pass' : 'test.fail',
+      ph: 'X',
+      ts: tsUs,
+      dur: durUs,
+      pid: 1,
+      tid: (idx % 2) + 1,
+      args: { exitCode: f.exitCode, flaky: Boolean(f.flaky) },
+    }
+    tsUs += durUs
+    return ev
+  })
+  return `${JSON.stringify({ traceEvents }, null, 2)}\n`
+}
+
 function buildBunTestArgs(options: RunnerOptions, cfg: BestingConfig): string[] {
   const args: string[] = ['test']
   if (options.watch)
@@ -297,7 +341,7 @@ function buildBunTestArgs(options: RunnerOptions, cfg: BestingConfig): string[] 
 
 export async function runBesting(options: RunnerOptions = {}): Promise<RunSummary> {
   const cwd = path.resolve(options.cwd ?? process.cwd())
-  const cfg = await resolveConfig(cwd)
+  const cfg = await resolveConfig(cwd, {}, { configFile: options.configFile })
   const started = performance.now()
   const reporter = options.reporter ?? cfg.reporters?.[0] ?? 'pretty'
 
@@ -441,6 +485,11 @@ export async function runBesting(options: RunnerOptions = {}): Promise<RunSummar
     }
 
     saveRunCache(cwd, summary)
+    if (options.traceOut) {
+      const absTrace = path.resolve(cwd, options.traceOut)
+      fs.mkdirSync(path.dirname(absTrace), { recursive: true })
+      fs.writeFileSync(absTrace, formatPerfettoTrace(summary), 'utf8')
+    }
     emitReport(summary, reporter, options.reportPath ?? path.join(cwd, '.besting/report/index.html'))
     return summary
   }
@@ -510,6 +559,18 @@ function emitReport(summary: RunSummary, reporter: BestingReporter, htmlOutPath?
     summary.htmlReportPath = out
     // eslint-disable-next-line no-console
     console.log(`HTML report written to ${out}`)
+    return
+  }
+  if (reporter === 'github-summary') {
+    const md = formatGithubSummary(summary)
+    if (process.env.GITHUB_STEP_SUMMARY) {
+      try {
+        fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, md, 'utf8')
+      }
+      catch {}
+    }
+    // eslint-disable-next-line no-console
+    console.log(md)
     return
   }
   if (reporter === 'github-actions') {

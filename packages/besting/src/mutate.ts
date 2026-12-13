@@ -67,7 +67,72 @@ const MUTATOR_RULES: readonly MutatorRule[] = [
   { name: 'GreaterOrEqual', pattern: />=/g, replace: () => '>' },
   { name: 'BooleanTrue', pattern: /\btrue\b/g, replace: () => 'false' },
   { name: 'BooleanFalse', pattern: /\bfalse\b/g, replace: () => 'true' },
+  { name: 'ArraySomeToEvery', pattern: /\.some\(/g, replace: () => '.every(' },
+  { name: 'ArrayEveryToSome', pattern: /\.every\(/g, replace: () => '.some(' },
+  { name: 'AddToSub', pattern: /(?<=\w)\s+\+\s+(?=\w)/g, replace: () => ' - ' },
 ]
+
+/**
+ * Mask string literals, template literals, and comments with spaces of identical
+ * length so mutator regexes never corrupt non-code tokens while preserving exact
+ * character offsets into the original source.
+ */
+function maskNonCodeTokens(source: string): string {
+  const chars = source.split('')
+  let i = 0
+  while (i < chars.length) {
+    const ch = chars[i]
+    const next = chars[i + 1]
+    if (ch === '/' && next === '/') {
+      while (i < chars.length && chars[i] !== '\n') {
+        chars[i] = ' '
+        i++
+      }
+      continue
+    }
+    if (ch === '/' && next === '*') {
+      chars[i] = ' '
+      chars[i + 1] = ' '
+      i += 2
+      while (i < chars.length && !(chars[i] === '*' && chars[i + 1] === '/')) {
+        if (chars[i] !== '\n')
+          chars[i] = ' '
+        i++
+      }
+      if (i < chars.length) {
+        chars[i] = ' '
+        if (i + 1 < chars.length)
+          chars[i + 1] = ' '
+        i += 2
+      }
+      continue
+    }
+    if (ch === '\'' || ch === '"' || ch === '`') {
+      const quote = ch
+      chars[i] = ' '
+      i++
+      while (i < chars.length) {
+        if (chars[i] === '\\' && i + 1 < chars.length) {
+          if (chars[i] !== '\n')
+            chars[i] = ' '
+          if (chars[i + 1] !== '\n')
+            chars[i + 1] = ' '
+          i += 2
+          continue
+        }
+        const cur = chars[i]
+        if (cur !== '\n')
+          chars[i] = ' '
+        i++
+        if (cur === quote)
+          break
+      }
+      continue
+    }
+    i++
+  }
+  return chars.join('')
+}
 
 function isCommentOrImportLine(lineText: string): boolean {
   const trimmed = lineText.trim()
@@ -86,18 +151,21 @@ function isCommentOrImportLine(lineText: string): boolean {
 export function generateMutants(filePath: string, source?: string, maxMutants: number = 40): Mutant[] {
   const abs = path.resolve(filePath)
   const content = source ?? fs.readFileSync(abs, 'utf8')
+  const masked = maskNonCodeTokens(content)
   const lines = content.split('\n')
+  const maskedLines = masked.split('\n')
   const mutants: Mutant[] = []
   let seq = 1
 
   let offset = 0
   for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
     const lineText = lines[lineIdx]
+    const scanLine = maskedLines[lineIdx]
     if (!isCommentOrImportLine(lineText)) {
       for (const rule of MUTATOR_RULES) {
         rule.pattern.lastIndex = 0
         let match: RegExpExecArray | null
-        while ((match = rule.pattern.exec(lineText)) !== null) {
+        while ((match = rule.pattern.exec(scanLine)) !== null) {
           if (mutants.length >= maxMutants)
             return mutants
           const original = match[0]
