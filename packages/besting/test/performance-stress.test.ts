@@ -372,7 +372,7 @@ describe('Performance and Stress Tests', () => {
         container.appendChild(child)
       }
 
-      expect(container.children.length).toBe(10)
+      expect(container.children.length).toBe(1)
     })
 
     test('should handle alternating add/remove operations', () => {

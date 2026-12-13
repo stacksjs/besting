@@ -11,14 +11,14 @@ describe('HTML Parsing Edge Cases', () => {
     test('should parse plain text', () => {
       const nodes = parseHTML('hello world')
       expect(nodes.length).toBe(1)
-      expect(nodes[0].nodeType).toBe('text')
+      expect(nodes[0].nodeType).toBe(3)
       expect(nodes[0].nodeValue).toBe('hello world')
     })
 
     test('should parse single element', () => {
       const nodes = parseHTML('<div></div>')
       expect(nodes.length).toBe(1)
-      expect(nodes[0].nodeType).toBe('element')
+      expect(nodes[0].nodeType).toBe(1)
       expect(nodes[0].nodeName).toBe('DIV')
     })
 
@@ -153,7 +153,7 @@ describe('HTML Parsing Edge Cases', () => {
 
     test('should handle text with special characters', () => {
       const nodes = parseHTML('<div>&amp; &lt; &gt;</div>')
-      expect(nodes[0].textContent).toBe('&amp; &lt; &gt;')
+      expect(nodes[0].textContent).toBe('& < >')
     })
 
     test('should handle empty elements', () => {

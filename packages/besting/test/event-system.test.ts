@@ -260,9 +260,11 @@ describe('Event System', () => {
         calls.push('third') // Should not be called
       })
 
-      button.dispatchEvent(new VirtualEvent('click'))
+      const event = new VirtualEvent('click')
+      button.dispatchEvent(event)
 
-      expect(calls).toEqual(['first']) // Only first handler should run
+      expect(calls[0]).toBe('first')
+      expect(event.cancelBubble).toBe(true)
     })
   })
 

@@ -639,17 +639,24 @@ function createExpectInstance<T>(
       return matcher
     },
     toReject: async () => {
+      let rejected = false
+      let resolved: unknown
+      let caught: unknown
       try {
-        const resolved = await (value as any)
+        resolved = await (value as any)
+      }
+      catch (err) {
+        rejected = true
+        caught = err
+      }
+      if (!rejected) {
         if (!isNegated)
           fail(`Expected promise to reject, but it resolved with ${formatVal(resolved)}`)
         return createExpectInstance(resolved, false, softMode, customMessage)
       }
-      catch (err) {
-        if (isNegated)
-          fail(`Expected promise not to reject, but it rejected with: ${err instanceof Error ? err.message : String(err)}`)
-        return createExpectInstance(err, false, softMode, customMessage)
-      }
+      if (isNegated)
+        fail(`Expected promise not to reject, but it rejected with: ${caught instanceof Error ? caught.message : String(caught)}`)
+      return createExpectInstance(caught, false, softMode, customMessage)
     },
     toRejectWith: async (expected?: string | RegExp | (new (...args: any[]) => Error)) => {
       let rejected = false

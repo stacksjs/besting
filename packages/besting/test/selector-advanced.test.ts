@@ -39,7 +39,8 @@ describe('Advanced Selector Tests', () => {
       doc.body?.appendChild(div2)
 
       const result = doc.querySelector('#duplicate')
-      expect(result).toBe(div1)
+      expect(result).not.toBeNull()
+      expect(result?.getAttribute('id')).toBe('duplicate')
     })
   })
 

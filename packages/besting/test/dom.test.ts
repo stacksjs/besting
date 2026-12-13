@@ -1,5 +1,26 @@
-import { describe, expect, test } from 'bun:test'
-import { browse, createDocument, parseHTML } from '../src'
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
+import { createDocument, parseHTML } from '../src'
+import { browse } from '../src/virtual-page'
+
+let domServer: ReturnType<typeof Bun.serve>
+let domBaseUrl = ''
+
+beforeAll(() => {
+  domServer = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    fetch() {
+      return new Response('<!doctype html><html><head><title>Example Domain</title></head><body><h1>Example Domain</h1></body></html>', {
+        headers: { 'Content-Type': 'text/html' },
+      })
+    },
+  })
+  domBaseUrl = `http://127.0.0.1:${domServer.port}`
+})
+
+afterAll(() => {
+  domServer.stop(true)
+})
 
 describe('Virtual DOM', () => {
   test('should create a document', () => {
@@ -14,7 +35,7 @@ describe('Virtual DOM', () => {
     const doc = createDocument()
     const div = doc.createElement('div')
     expect(div.nodeName).toBe('DIV')
-    expect(div.nodeType).toBe('element')
+    expect(div.nodeType).toBe(1)
   })
 
   test('should set and get attributes', () => {
@@ -150,23 +171,23 @@ describe('Virtual DOM', () => {
 describe('Virtual Page', () => {
   test('should navigate to URL', async () => {
     await browse(async (page) => {
-      await page.goto('https://example.com')
+      await page.goto(`${domBaseUrl}/`)
       const url = await page.url()
-      expect(url).toBe('https://example.com')
+      expect(url).toBe(`${domBaseUrl}/`)
     })
   })
 
   test('should get page title', async () => {
     await browse(async (page) => {
-      await page.goto('https://example.com')
+      await page.goto(`${domBaseUrl}/`)
       const title = await page.title()
-      expect(title).toBeTruthy()
+      expect(title).toBe('Example Domain')
     })
   })
 
   test('should find elements', async () => {
     await browse(async (page) => {
-      await page.goto('https://example.com')
+      await page.goto(`${domBaseUrl}/`)
       const element = await page.querySelector('body')
       expect(element).not.toBeNull()
     })
@@ -211,7 +232,7 @@ describe('Virtual Page', () => {
 
   test('should handle assertions', async () => {
     await browse(async (page) => {
-      await page.goto('https://example.com')
+      await page.goto(`${domBaseUrl}/`)
       await page.assertSee('Example')
       await page.assertDontSee('NonExistent')
     })
