@@ -5,7 +5,7 @@ export * from './assertable-json'
 export * from './auth'
 export * from './bench'
 // Export Browser from ./browser (gives precedence over virtual-page's browse)
-export { browse, browser, BrowserPool, findChrome, findFirefox, PageChain, type Browser, type BrowserFactory, type BrowserOptions, type BrowserType, type ElementHandle, type Page, type PageScreenshotOptions } from './browser'
+export { browse, browser, BrowserPool, findChrome, findFirefox, PageChain, type Browser, type BrowserFactory, type BrowserOptions, type BrowserType, type ElementHandle, type FrameLocatorHandle, type HarArchive, type HarEntry, type Page, type PageDownload, type PageScreenshotOptions, type ViewportPreset } from './browser'
 export * from './cache'
 export * from './chrome'
 export * from './command'

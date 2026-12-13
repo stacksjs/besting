@@ -94,6 +94,12 @@ export function generateHtmlReport(summary: RunSummary, options: { title?: strin
     .file-dur { font-size: 0.8rem; color: var(--muted); }
     .file-body { display: none; border-top: 1px solid var(--border); padding: 12px 14px; background: #090d14; }
     .file-card.open .file-body { display: block; }
+    .diff-slider { position: relative; max-width: 640px; margin: 12px 0; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+    .diff-slider img { display: block; width: 100%; height: auto; }
+    .diff-overlay { position: absolute; inset: 0; overflow: hidden; border-right: 2px solid var(--accent); }
+    .diff-range { width: 100%; margin-top: 6px; }
+    .filmstrip { display: flex; gap: 6px; overflow-x: auto; padding: 8px 0; }
+    .filmstrip img { height: 72px; border-radius: 4px; border: 1px solid var(--border); }
     pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, SFMono-Regular, monospace; font-size: 0.8rem; color: #d1d5db; max-height: 360px; overflow: auto; }
   </style>
 </head>
@@ -155,6 +161,24 @@ export function generateHtmlReport(summary: RunSummary, options: { title?: strin
         const pre = document.createElement('pre');
         pre.textContent = (f.leakWarning ? '[LEAK] ' + f.leakWarning + '\\n' : '') + (f.stderr || f.stdout || '(no output)');
         body.appendChild(pre);
+        if (f.visualDiff) {
+          const wrap = document.createElement('div');
+          wrap.innerHTML = '<div class="diff-slider"><img src="' + f.visualDiff.baselineDataUrl + '" alt="baseline" /><div class="diff-overlay" style="width:50%"><img src="' + f.visualDiff.actualDataUrl + '" alt="actual" /></div></div><input class="diff-range" type="range" min="0" max="100" value="50" />';
+          const range = wrap.querySelector('.diff-range');
+          const overlay = wrap.querySelector('.diff-overlay');
+          range.oninput = () => { overlay.style.width = range.value + '%'; };
+          body.appendChild(wrap);
+        }
+        if (f.screencastFrames && f.screencastFrames.length) {
+          const strip = document.createElement('div');
+          strip.className = 'filmstrip';
+          for (const frame of f.screencastFrames) {
+            const img = document.createElement('img');
+            img.src = frame;
+            strip.appendChild(img);
+          }
+          body.appendChild(strip);
+        }
         card.appendChild(head);
         card.appendChild(body);
         listEl.appendChild(card);

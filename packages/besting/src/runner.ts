@@ -51,6 +51,13 @@ export interface FileRunSummary {
   attempts?: number
   flaky?: boolean
   leakWarning?: string
+  visualDiff?: {
+    name?: string
+    baselineDataUrl: string
+    actualDataUrl: string
+    diffDataUrl?: string
+  }
+  screencastFrames?: string[]
 }
 
 export interface RunSummary {

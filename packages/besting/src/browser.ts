@@ -33,7 +33,50 @@ export interface BrowserOptions {
   executablePath?: string
   /** On macOS, clone Chrome without GoogleUpdater keys to prevent mid-run SIGTERM. */
   isolateMacUpdater?: boolean
+  /** Path to an unpacked Chrome extension directory to load on startup. */
+  extensionPath?: string
 }
+
+export interface HarEntry {
+  startedDateTime: string
+  time: number
+  request: {
+    method: string
+    url: string
+    headers: Array<{ name: string, value: string }>
+  }
+  response: {
+    status: number
+    statusText: string
+    headers: Array<{ name: string, value: string }>
+    content: { size: number, mimeType: string, text: string }
+  }
+}
+
+export interface HarArchive {
+  log: {
+    version: '1.2'
+    creator: { name: 'besting', version: string }
+    entries: HarEntry[]
+  }
+}
+
+export interface PageDownload {
+  filename: string
+  path: string
+  bytes: () => Uint8Array
+  text: () => string
+  assertFilename: (expected: string | RegExp) => PageDownload
+}
+
+export interface FrameLocatorHandle {
+  text: (selector: string) => Promise<string>
+  click: (selector: string) => Promise<void>
+  fill: (selector: string, value: string) => Promise<void>
+  assertSee: (text: string) => Promise<void>
+}
+
+export type ViewportPreset = 'mobile' | 'tablet' | 'desktop' | { name: string, width: number, height: number }
 
 export interface ElementHandle {
   click: () => Promise<void>
@@ -954,6 +997,284 @@ export class Page implements AsyncDisposable {
     return new PageChain(this)
   }
 
+  // --- HAR 1.2 Record & Replay ---
+
+  async recordHar(outPath?: string): Promise<{ stop: () => Promise<HarArchive> }> {
+    await this.ensureDomain('Network')
+    const entries: HarEntry[] = []
+    const reqMeta = new Map<string, { method: string, url: string, startedAt: number, headers: Array<{ name: string, value: string }> }>()
+
+    const onReq = (params: any): void => {
+      const headers = Object.entries(params.request?.headers ?? {}).map(([name, value]) => ({ name, value: String(value) }))
+      reqMeta.set(params.requestId, {
+        method: params.request?.method ?? 'GET',
+        url: params.request?.url ?? '',
+        startedAt: Date.now(),
+        headers,
+      })
+    }
+
+    const onRes = (params: any): void => {
+      const meta = reqMeta.get(params.requestId)
+      if (!meta)
+        return
+      const resHeaders = Object.entries(params.response?.headers ?? {}).map(([name, value]) => ({ name, value: String(value) }))
+      const mimeType = String(params.response?.mimeType ?? 'application/octet-stream')
+      const status = Number(params.response?.status ?? 200)
+      const statusText = String(params.response?.statusText ?? '')
+      const elapsed = Date.now() - meta.startedAt
+      void this.client.send('Network.getResponseBody', { requestId: params.requestId })
+        .then((bodyRes: any) => {
+          const text = String(bodyRes?.body ?? '')
+          entries.push({
+            startedDateTime: new Date(meta.startedAt).toISOString(),
+            time: elapsed,
+            request: { method: meta.method, url: meta.url, headers: meta.headers },
+            response: {
+              status,
+              statusText,
+              headers: resHeaders,
+              content: { size: text.length, mimeType, text },
+            },
+          })
+        })
+        .catch(() => {
+          entries.push({
+            startedDateTime: new Date(meta.startedAt).toISOString(),
+            time: elapsed,
+            request: { method: meta.method, url: meta.url, headers: meta.headers },
+            response: {
+              status,
+              statusText,
+              headers: resHeaders,
+              content: { size: 0, mimeType, text: '' },
+            },
+          })
+        })
+    }
+
+    this.client.on('Network.requestWillBeSent', onReq)
+    this.client.on('Network.responseReceived', onRes)
+
+    return {
+      stop: async (): Promise<HarArchive> => {
+        await sleep(60)
+        this.client.off('Network.requestWillBeSent', onReq)
+        this.client.off('Network.responseReceived', onRes)
+        const har: HarArchive = {
+          log: {
+            version: '1.2',
+            creator: { name: 'besting', version: '0.1.0' },
+            entries,
+          },
+        }
+        if (outPath) {
+          const abs = path.resolve(outPath)
+          fs.mkdirSync(path.dirname(abs), { recursive: true })
+          fs.writeFileSync(abs, `${JSON.stringify(har, null, 2)}\n`, 'utf8')
+        }
+        return har
+      },
+    }
+  }
+
+  async replayHar(harOrPath: string | HarArchive): Promise<void> {
+    const har: HarArchive = typeof harOrPath === 'string'
+      ? JSON.parse(fs.readFileSync(path.resolve(harOrPath), 'utf8')) as HarArchive
+      : harOrPath
+
+    const byUrl = new Map<string, HarEntry>()
+    for (const entry of har.log?.entries ?? [])
+      byUrl.set(entry.request.url, entry)
+
+    await this.route('**/*', async (route) => {
+      const hit = byUrl.get(route.url)
+      if (!hit) {
+        await route.continue()
+        return
+      }
+      const headers: Record<string, string> = {}
+      for (const h of hit.response.headers)
+        headers[h.name] = h.value
+      await route.fulfill({
+        status: hit.response.status,
+        contentType: hit.response.content.mimeType || 'text/plain',
+        headers,
+        body: hit.response.content.text ?? '',
+      })
+    })
+  }
+
+  // --- CDP Screencast Failure Filmstrip ---
+
+  async startScreencast(options: { maxFrames?: number, quality?: number } = {}): Promise<{ stop: (saveDir?: string) => Promise<string[]> }> {
+    await this.ensureDomain('Page')
+    const maxFrames = options.maxFrames ?? 30
+    const frames: string[] = []
+    const onFrame = (params: any): void => {
+      if (params?.data) {
+        frames.push(String(params.data))
+        if (frames.length > maxFrames)
+          frames.shift()
+      }
+      if (params?.sessionId !== undefined)
+        void this.client.send('Page.screencastFrameAck', { sessionId: params.sessionId }).catch(() => {})
+    }
+
+    this.client.on('Page.screencastFrame', onFrame)
+    await this.client.send('Page.startScreencast', {
+      format: 'jpeg',
+      quality: options.quality ?? 65,
+      everyNthFrame: 1,
+    })
+
+    return {
+      stop: async (saveDir?: string): Promise<string[]> => {
+        this.client.off('Page.screencastFrame', onFrame)
+        await this.client.send('Page.stopScreencast').catch(() => {})
+        if (saveDir) {
+          const abs = path.resolve(saveDir)
+          fs.mkdirSync(abs, { recursive: true })
+          return frames.map((b64, i) => {
+            const out = path.join(abs, `frame-${String(i + 1).padStart(3, '0')}.jpg`)
+            fs.writeFileSync(out, Buffer.from(b64, 'base64'))
+            return out
+          })
+        }
+        return frames.map(b64 => `data:image/jpeg;base64,${b64}`)
+      },
+    }
+  }
+
+  // --- Iframe & Shadow DOM Locators ---
+
+  frameLocator(iframeSelector: string): FrameLocatorHandle {
+    const execInFrame = async <T>(fnBody: string, arg?: unknown): Promise<T> => {
+      return await this.evaluate((frameSel: string, code: string, extra: unknown) => {
+        const iframe = document.querySelector(frameSel) as HTMLIFrameElement | null
+        if (!iframe || !iframe.contentDocument)
+          throw new Error(`Iframe "${frameSel}" not found or cross-origin inaccessible.`)
+        // eslint-disable-next-line no-new-func
+        const runner = new Function('doc', 'arg', code)
+        return runner(iframe.contentDocument, extra)
+      }, iframeSelector, fnBody, arg)
+    }
+
+    return {
+      text: async (selector: string) => execInFrame<string>(
+        'const el = doc.querySelector(arg); if (!el) throw new Error("Frame selector not found: " + arg); return (el.textContent || "").trim()',
+        selector,
+      ),
+      click: async (selector: string) => {
+        await execInFrame<void>(
+          'const el = doc.querySelector(arg); if (!el) throw new Error("Frame selector not found: " + arg); el.click()',
+          selector,
+        )
+      },
+      fill: async (selector: string, value: string) => {
+        await execInFrame<void>(
+          'const el = doc.querySelector(arg.selector); if (!el) throw new Error("Frame selector not found: " + arg.selector); el.value = arg.value; el.dispatchEvent(new Event("input", { bubbles: true })); el.dispatchEvent(new Event("change", { bubbles: true }))',
+          { selector, value },
+        )
+      },
+      assertSee: async (expectedText: string) => {
+        const body = await execInFrame<string>('return doc.body ? (doc.body.textContent || "") : ""')
+        if (!body.includes(expectedText))
+          throw new Error(`Expected iframe "${iframeSelector}" to contain "${expectedText}".`)
+      },
+    }
+  }
+
+  async shadowText(hostSelector: string, innerSelector: string): Promise<string> {
+    return await this.evaluate((hostSel: string, innerSel: string) => {
+      const host = document.querySelector(hostSel) as HTMLElement | null
+      if (!host?.shadowRoot)
+        throw new Error(`Shadow host "${hostSel}" not found or has no open shadowRoot.`)
+      const target = host.shadowRoot.querySelector(innerSel)
+      if (!target)
+        throw new Error(`Shadow inner selector "${innerSel}" not found inside "${hostSel}".`)
+      return (target.textContent || '').trim()
+    }, hostSelector, innerSelector)
+  }
+
+  // --- Downloads ---
+
+  async waitForDownload(trigger: () => Promise<void>, options: { timeout?: number } = {}): Promise<PageDownload> {
+    const dlDir = fs.mkdtempSync(path.join(os.tmpdir(), 'besting-dl-'))
+    await this.client.send('Browser.setDownloadBehavior', {
+      behavior: 'allow',
+      downloadPath: dlDir,
+    }).catch(async () => {
+      await this.client.send('Page.setDownloadBehavior', { behavior: 'allow', downloadPath: dlDir })
+    })
+
+    const before = new Set(fs.readdirSync(dlDir))
+    await trigger()
+
+    const deadline = Date.now() + (options.timeout ?? this.timeout)
+    while (Date.now() < deadline) {
+      const files = fs.readdirSync(dlDir).filter(f => !before.has(f) && !f.endsWith('.crdownload') && !f.endsWith('.tmp'))
+      if (files.length > 0) {
+        const filename = files[0]
+        const fullPath = path.join(dlDir, filename)
+        const dl: PageDownload = {
+          filename,
+          path: fullPath,
+          bytes: () => new Uint8Array(fs.readFileSync(fullPath)),
+          text: () => fs.readFileSync(fullPath, 'utf8'),
+          assertFilename(expected: string | RegExp) {
+            const ok = expected instanceof RegExp ? expected.test(filename) : filename === expected || filename.includes(expected)
+            if (!ok)
+              throw new Error(`Expected downloaded filename matching ${String(expected)}, got "${filename}".`)
+            return dl
+          },
+        }
+        return dl
+      }
+      await sleep(50)
+    }
+    throw new Error(`Timed out waiting for browser download into ${dlDir}`)
+  }
+
+  // --- Responsive Viewport Matrices & Layout Guards ---
+
+  async assertNoHorizontalOverflow(): Promise<this> {
+    const info = await this.evaluate(() => ({
+      scrollWidth: document.documentElement.scrollWidth,
+      clientWidth: document.documentElement.clientWidth,
+    }))
+    if (info.scrollWidth > info.clientWidth + 1)
+      throw new Error(`Horizontal overflow detected: scrollWidth=${info.scrollWidth}px > clientWidth=${info.clientWidth}px.`)
+    return this
+  }
+
+  async assertNoBrokenImages(): Promise<this> {
+    const broken = await this.evaluate(() => {
+      return Array.from(document.querySelectorAll('img'))
+        .filter(img => !img.complete || img.naturalWidth === 0)
+        .map(img => img.getAttribute('src') || '<no-src>')
+    })
+    if (broken.length > 0)
+      throw new Error(`Detected ${broken.length} broken image(s): ${broken.join(', ')}`)
+    return this
+  }
+
+  async testViewports(
+    viewports: readonly ViewportPreset[],
+    fn: (viewport: { name: string, width: number, height: number }) => Promise<void>,
+  ): Promise<void> {
+    const presetDims: Record<'mobile' | 'tablet' | 'desktop', { name: string, width: number, height: number }> = {
+      mobile: { name: 'mobile', width: 390, height: 844 },
+      tablet: { name: 'tablet', width: 768, height: 1024 },
+      desktop: { name: 'desktop', width: 1440, height: 900 },
+    }
+    for (const vp of viewports) {
+      const dims = typeof vp === 'string' ? presetDims[vp] : vp
+      await this.setViewport(dims.width, dims.height)
+      await fn(dims)
+    }
+  }
+
   // --- Advanced Mouse Interactions (Center-Point) ---
 
   async hover(selector: string): Promise<void> {
@@ -1578,6 +1899,7 @@ export class Browser implements AsyncDisposable {
       devtools: options.devtools || false,
       executablePath: options.executablePath || '',
       isolateMacUpdater: options.isolateMacUpdater ?? process.env.BESTING_ISOLATE_MAC_CHROME === '1',
+      extensionPath: options.extensionPath || '',
     }
   }
 
@@ -1632,7 +1954,12 @@ export class Browser implements AsyncDisposable {
       '--disable-component-extensions-with-background-pages',
       '--disable-default-apps',
       '--disable-dev-shm-usage',
-      '--disable-extensions',
+      ...(this.options.extensionPath
+        ? [
+            `--disable-extensions-except=${path.resolve(this.options.extensionPath)}`,
+            `--load-extension=${path.resolve(this.options.extensionPath)}`,
+          ]
+        : ['--disable-extensions']),
       '--disable-features=TranslateUI',
       '--disable-hang-monitor',
       '--disable-ipc-flooding-protection',
