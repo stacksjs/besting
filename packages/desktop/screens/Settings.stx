@@ -1,0 +1,367 @@
+<script client>
+import type {
+  DesktopSettingsDto,
+  DoctorDto,
+  PreferredEditor,
+  WorkspaceStateDto,
+  WorkspaceSummaryDto,
+} from '../src/client'
+import {
+  apiDelete,
+  apiGet,
+  apiPost,
+  getAppVersionLabel,
+  getInitialWindowParam,
+  notifyOtherWindows,
+  onDesktopMessage,
+  readEventText,
+  shortenPath,
+} from '../src/client'
+
+type SettingsPane = 'workspaces' | 'runner' | 'doctor'
+
+const initialPane = (getInitialWindowParam('pane') || 'workspaces') as SettingsPane
+const currentPane = state<SettingsPane>(initialPane === 'runner' || initialPane === 'doctor' ? initialPane : 'workspaces')
+
+const workspaces = state<WorkspaceSummaryDto[]>([])
+const activeWorkspacePath = state('')
+const settings = state<DesktopSettingsDto>({
+  scanRoots: ['~/Code/Tools', '~/Code/Apps', '~/Code'],
+  preferredEditor: 'cursor',
+  defaultWorkers: 2,
+  defaultIsolated: false,
+  autoRefreshSec: 0,
+})
+const doctor = state<DoctorDto | null>(null)
+
+const addWorkspaceInput = state('')
+const newRootInput = state('')
+const notice = state('')
+const busy = state(false)
+const appVersion = getAppVersionLabel()
+
+const EDITORS: Array<{ id: PreferredEditor, label: string }> = [
+  { id: 'cursor', label: 'Cursor' },
+  { id: 'vscode', label: 'VS Code' },
+  { id: 'zed', label: 'Zed' },
+  { id: 'antigravity', label: 'Antigravity' },
+  { id: 'system', label: 'macOS Default' },
+]
+
+async function loadAll(rescan = false): Promise<void> {
+  busy.set(true)
+  try {
+    const res = rescan
+      ? await apiPost<{ workspaces: WorkspaceSummaryDto[], activeWorkspace: string, settings: DesktopSettingsDto }>('/api/workspaces/scan')
+      : await apiGet<{ workspaces: WorkspaceSummaryDto[], activeWorkspace: string, settings: DesktopSettingsDto }>('/api/workspaces')
+    workspaces.set(res.workspaces)
+    activeWorkspacePath.set(res.activeWorkspace)
+    settings.set(res.settings)
+
+    const st = await apiGet<WorkspaceStateDto>(`/api/state?workspace=${encodeURIComponent(res.activeWorkspace)}`)
+    doctor.set(st.doctor)
+  }
+  catch (err) {
+    notice.set(err instanceof Error ? err.message : 'Failed to load desktop settings.')
+  }
+  finally {
+    busy.set(false)
+  }
+}
+
+async function selectWorkspace(targetPath: string): Promise<void> {
+  try {
+    const res = await apiPost<{ workspaces: WorkspaceSummaryDto[], activeWorkspace: string, state: WorkspaceStateDto }>('/api/workspaces/select', { path: targetPath })
+    workspaces.set(res.workspaces)
+    activeWorkspacePath.set(res.activeWorkspace)
+    doctor.set(res.state.doctor)
+    notifyOtherWindows({ type: 'besting:sync', reason: 'workspace' })
+    notice.set(`Active workspace set to ${res.state.workspace.name}.`)
+  }
+  catch (err) {
+    notice.set(err instanceof Error ? err.message : 'Could not switch workspace.')
+  }
+}
+
+async function addWorkspace(): Promise<void> {
+  const raw = addWorkspaceInput().trim()
+  if (!raw)
+    return
+  try {
+    const res = await apiPost<{ workspaces: WorkspaceSummaryDto[], activeWorkspace: string, state: WorkspaceStateDto }>('/api/workspaces/add', { path: raw })
+    workspaces.set(res.workspaces)
+    activeWorkspacePath.set(res.activeWorkspace)
+    doctor.set(res.state.doctor)
+    addWorkspaceInput.set('')
+    notifyOtherWindows({ type: 'besting:sync', reason: 'workspace' })
+    notice.set(`Added workspace ${res.state.workspace.name}.`)
+  }
+  catch (err) {
+    notice.set(err instanceof Error ? err.message : 'Could not add workspace path.')
+  }
+}
+
+async function removeWorkspace(targetPath: string): Promise<void> {
+  try {
+    const res = await apiDelete<{ workspaces: WorkspaceSummaryDto[], activeWorkspace: string }>(`/api/workspaces?path=${encodeURIComponent(targetPath)}`)
+    workspaces.set(res.workspaces)
+    activeWorkspacePath.set(res.activeWorkspace)
+    notifyOtherWindows({ type: 'besting:sync', reason: 'workspace' })
+    notice.set('Removed workspace from saved list.')
+  }
+  catch (err) {
+    notice.set(err instanceof Error ? err.message : 'Could not remove workspace.')
+  }
+}
+
+async function saveSettings(patch: Partial<DesktopSettingsDto>): Promise<void> {
+  try {
+    const res = await apiPost<{ settings: DesktopSettingsDto, workspaces: WorkspaceSummaryDto[] }>('/api/settings', patch)
+    settings.set(res.settings)
+    workspaces.set(res.workspaces)
+    notifyOtherWindows({ type: 'besting:sync', reason: 'settings' })
+    notice.set('Settings saved.')
+  }
+  catch (err) {
+    notice.set(err instanceof Error ? err.message : 'Could not save settings.')
+  }
+}
+
+async function addScanRoot(): Promise<void> {
+  const root = newRootInput().trim()
+  if (!root)
+    return
+  const nextRoots = [...new Set([...settings().scanRoots, root])]
+  newRootInput.set('')
+  await saveSettings({ scanRoots: nextRoots })
+}
+
+async function removeScanRoot(root: string): Promise<void> {
+  const nextRoots = settings().scanRoots.filter(r => r !== root)
+  if (nextRoots.length === 0)
+    return
+  await saveSettings({ scanRoots: nextRoots })
+}
+
+onMount(() => {
+  const stop = onDesktopMessage((msg) => {
+    if (msg.type === 'besting:settings-pane' && typeof msg.pane === 'string') {
+      if (msg.pane === 'workspaces' || msg.pane === 'runner' || msg.pane === 'doctor')
+        currentPane.set(msg.pane)
+    }
+  })
+  void loadAll(false)
+  return () => stop()
+})
+</script>
+
+<View class="flex-1 flex-row" style="background-color: windowBackground" testID="besting-settings">
+  <!-- Native macOS Settings Sidebar -->
+  <View class="flex-col justify-between shrink-0 pb-[16px] pt-[44px] px-[12px] w-[200px] border-r" style="background-color: controlBackground; border-color: separator">
+    <View class="flex-col gap-[4px]">
+      <Pressable
+        testID="settings-tab-workspaces"
+        class="flex-row gap-[8px] items-center px-[10px] h-[34px] rounded-[8px]"
+        :style="currentPane() === 'workspaces' ? 'background-color: #05966922' : 'background-color: transparent'"
+        @click="currentPane.set('workspaces')"
+      >
+        <Icon symbol="folder.fill" class="h-[13px] w-[13px]" :style="currentPane() === 'workspaces' ? 'color: #059669' : 'color: secondaryLabel'" />
+        <Text class="font-medium text-[13px]" :style="currentPane() === 'workspaces' ? 'color: #059669' : 'color: label'" :text="'Workspaces'" />
+      </Pressable>
+
+      <Pressable
+        testID="settings-tab-runner"
+        class="flex-row gap-[8px] items-center px-[10px] h-[34px] rounded-[8px]"
+        :style="currentPane() === 'runner' ? 'background-color: #05966922' : 'background-color: transparent'"
+        @click="currentPane.set('runner')"
+      >
+        <Icon symbol="slider.horizontal.3" class="h-[13px] w-[13px]" :style="currentPane() === 'runner' ? 'color: #059669' : 'color: secondaryLabel'" />
+        <Text class="font-medium text-[13px]" :style="currentPane() === 'runner' ? 'color: #059669' : 'color: label'" :text="'Runner & Editor'" />
+      </Pressable>
+
+      <Pressable
+        testID="settings-tab-doctor"
+        class="flex-row gap-[8px] items-center px-[10px] h-[34px] rounded-[8px]"
+        :style="currentPane() === 'doctor' ? 'background-color: #05966922' : 'background-color: transparent'"
+        @click="currentPane.set('doctor')"
+      >
+        <Icon symbol="stethoscope" class="h-[13px] w-[13px]" :style="currentPane() === 'doctor' ? 'color: #059669' : 'color: secondaryLabel'" />
+        <Text class="font-medium text-[13px]" :style="currentPane() === 'doctor' ? 'color: #059669' : 'color: label'" :text="'Doctor & About'" />
+      </Pressable>
+    </View>
+
+    <View class="px-[8px]">
+      <Text class="text-[11px]" style="color: secondaryLabel" :text="'Besting v' + appVersion" />
+    </View>
+  </View>
+
+  <!-- Settings Detail Area -->
+  <ScrollView class="flex-1">
+    <View class="flex-col gap-[18px] pb-[28px] pt-[44px] px-[26px]">
+      <View :if="notice()" class="flex-row items-center justify-between px-[12px] py-[9px] border rounded-[10px]" style="background-color: #05966916; border-color: #05966940">
+        <Text class="text-[12px]" style="color: #059669" :text="notice()" />
+        <Pressable @click="notice.set('')">
+          <Icon symbol="xmark" class="h-[10px] w-[10px]" style="color: #059669" />
+        </Pressable>
+      </View>
+
+      <!-- WORKSPACES PANE -->
+      <View :if="currentPane() === 'workspaces'" class="flex-col gap-[16px]">
+        <View class="flex-row items-center justify-between">
+          <View class="flex-col gap-[2px]">
+            <Text class="font-bold text-[18px]" style="color: label" :text="'Local Workspaces'" />
+            <Text class="text-[12px]" style="color: secondaryLabel" :text="'Auto-discovered repositories with Besting configs or Bun test suites.'" />
+          </View>
+          <Pressable class="flex-row gap-[6px] items-center justify-center px-[12px] h-[30px] border rounded-[8px]" style="border-color: separator; background-color: controlBackground" @click="loadAll(true)">
+            <Icon symbol="arrow.clockwise" class="h-[11px] w-[11px]" style="color: #059669" />
+            <Text class="font-medium text-[12px]" style="color: label" :text="busy() ? 'Scanning...' : 'Rescan'" />
+          </Pressable>
+        </View>
+
+        <View class="flex-row gap-[8px]">
+          <View class="flex-1 flex-row items-center px-[10px] h-[32px] border rounded-[8px]" style="border-color: separator; background-color: controlBackground">
+            <TextInput class="flex-1 h-[20px] text-[12px]" :bordered="false" placeholder="~/Code/Tools/my-project" :value="addWorkspaceInput()" @input="addWorkspaceInput.set(readEventText($event))" />
+          </View>
+          <Pressable class="items-center justify-center px-[14px] h-[32px] rounded-[8px]" style="background-color: #059669" @click="addWorkspace()">
+            <Text class="font-semibold text-[12px]" style="color: #ffffff" :text="'Add Path'" />
+          </Pressable>
+        </View>
+
+        <View class="flex-col gap-[6px]">
+          <View
+            :for="ws in workspaces()"
+            :key="ws.id"
+            class="flex-row items-center justify-between px-[12px] py-[10px] border rounded-[10px]"
+            :style="activeWorkspacePath() === ws.path ? 'background-color: #05966914; border-color: #05966955' : 'background-color: controlBackground; border-color: separator'"
+          >
+            <Pressable class="flex-1 flex-col gap-[2px] pr-[10px] min-w-0" @click="selectWorkspace(ws.path)">
+              <Text class="font-semibold text-[13px]" style="color: label" :numberOfLines="1" :text="ws.name" />
+              <Text class="text-[11px]" style="color: secondaryLabel" :numberOfLines="1" :text="shortenPath(ws.path) + ' · ' + ws.testFileCount + ' test files'" />
+            </Pressable>
+            <View class="flex-row gap-[8px] items-center shrink-0">
+              <Text :if="activeWorkspacePath() === ws.path" class="font-semibold text-[11px]" style="color: #059669" :text="'Active'" />
+              <Pressable :if="activeWorkspacePath() !== ws.path" class="px-[8px] py-[4px] border rounded-[6px]" style="border-color: separator" @click="selectWorkspace(ws.path)">
+                <Text class="text-[11px]" style="color: label" :text="'Select'" />
+              </Pressable>
+              <Pressable class="px-[6px] py-[4px]" @click="removeWorkspace(ws.path)">
+                <Icon symbol="trash" class="h-[11px] w-[11px]" style="color: secondaryLabel" />
+              </Pressable>
+            </View>
+          </View>
+        </View>
+
+        <View class="flex-col gap-[8px] pt-[6px]">
+          <Text class="font-semibold text-[13px]" style="color: label" :text="'Discovery Scan Roots'" />
+          <View class="flex-row gap-[8px]">
+            <View class="flex-1 flex-row items-center px-[10px] h-[30px] border rounded-[8px]" style="border-color: separator; background-color: controlBackground">
+              <TextInput class="flex-1 h-[18px] text-[12px]" :bordered="false" placeholder="Add directory root (e.g. ~/Code)" :value="newRootInput()" @input="newRootInput.set(readEventText($event))" />
+            </View>
+            <Pressable class="items-center justify-center px-[12px] h-[30px] border rounded-[8px]" style="border-color: separator; background-color: controlBackground" @click="addScanRoot()">
+              <Text class="font-medium text-[12px]" style="color: label" :text="'Add Root'" />
+            </Pressable>
+          </View>
+          <View class="flex-row flex-wrap gap-[6px]">
+            <Pressable
+              :for="root in settings().scanRoots"
+              :key="root"
+              class="flex-row gap-[6px] items-center px-[10px] py-[5px] border rounded-full"
+              style="border-color: separator; background-color: controlBackground"
+              @click="removeScanRoot(root)"
+            >
+              <Text class="font-mono text-[11px]" style="color: label" :text="root" />
+              <Icon symbol="xmark" class="h-[9px] w-[9px]" style="color: secondaryLabel" />
+            </Pressable>
+          </View>
+        </View>
+      </View>
+
+      <!-- RUNNER & EDITOR PANE -->
+      <View :if="currentPane() === 'runner'" class="flex-col gap-[16px]">
+        <View class="flex-col gap-[2px]">
+          <Text class="font-bold text-[18px]" style="color: label" :text="'Runner & Editor Preferences'" />
+          <Text class="text-[12px]" style="color: secondaryLabel" :text="'Bounded concurrency defaults and preferred code editor for jump-to-line.'" />
+        </View>
+
+        <View class="flex-col gap-[10px] p-[16px] border rounded-[12px]" style="background-color: controlBackground; border-color: separator">
+          <Text class="font-semibold text-[13px]" style="color: label" :text="'Preferred Editor'" />
+          <View class="flex-row flex-wrap gap-[8px]">
+            <Pressable
+              :for="ed in EDITORS"
+              :key="ed.id"
+              class="px-[12px] py-[7px] border rounded-[8px]"
+              :style="settings().preferredEditor === ed.id ? 'background-color: #059669; border-color: #059669' : 'border-color: separator'"
+              @click="saveSettings({ preferredEditor: ed.id })"
+            >
+              <Text class="font-medium text-[12px]" :style="settings().preferredEditor === ed.id ? 'color: #ffffff' : 'color: label'" :text="ed.label" />
+            </Pressable>
+          </View>
+        </View>
+
+        <View class="flex-col gap-[12px] p-[16px] border rounded-[12px]" style="background-color: controlBackground; border-color: separator">
+          <View class="flex-row items-center justify-between">
+            <View class="flex-col gap-[2px]">
+              <Text class="font-semibold text-[13px]" style="color: label" :text="'Default Worker Concurrency'" />
+              <Text class="text-[11px]" style="color: secondaryLabel" :text="'Capped at 2 workers for thermal & unified-memory safety.'" />
+            </View>
+            <View class="flex-row gap-[6px]">
+              <Pressable class="px-[12px] py-[6px] border rounded-[8px]" :style="settings().defaultWorkers === 1 ? 'background-color: #059669; border-color: #059669' : 'border-color: separator'" @click="saveSettings({ defaultWorkers: 1 })">
+                <Text class="font-semibold text-[12px]" :style="settings().defaultWorkers === 1 ? 'color: #ffffff' : 'color: label'" :text="'1 Worker'" />
+              </Pressable>
+              <Pressable class="px-[12px] py-[6px] border rounded-[8px]" :style="settings().defaultWorkers === 2 ? 'background-color: #059669; border-color: #059669' : 'border-color: separator'" @click="saveSettings({ defaultWorkers: 2 })">
+                <Text class="font-semibold text-[12px]" :style="settings().defaultWorkers === 2 ? 'color: #ffffff' : 'color: label'" :text="'2 Workers'" />
+              </Pressable>
+            </View>
+          </View>
+
+          <View class="h-[1px]" style="background-color: separator" />
+
+          <View class="flex-row items-center justify-between">
+            <View class="flex-col gap-[2px]">
+              <Text class="font-semibold text-[13px]" style="color: label" :text="'Process-Isolated Test Runs'" />
+              <Text class="text-[11px]" style="color: secondaryLabel" :text="'Spawn each test file in an isolated process group.'" />
+            </View>
+            <Pressable class="px-[12px] py-[6px] border rounded-[8px]" :style="settings().defaultIsolated ? 'background-color: #059669; border-color: #059669' : 'border-color: separator'" @click="saveSettings({ defaultIsolated: !settings().defaultIsolated })">
+              <Text class="font-semibold text-[12px]" :style="settings().defaultIsolated ? 'color: #ffffff' : 'color: label'" :text="settings().defaultIsolated ? 'Enabled' : 'Disabled'" />
+            </Pressable>
+          </View>
+        </View>
+      </View>
+
+      <!-- DOCTOR & ABOUT PANE -->
+      <View :if="currentPane() === 'doctor'" class="flex-col gap-[16px]">
+        <View class="flex-col gap-[2px]">
+          <Text class="font-bold text-[18px]" style="color: label" :text="'Environment Doctor'" />
+          <Text class="text-[12px]" style="color: secondaryLabel" :text="'Runtime diagnostics for the active Besting workspace.'" />
+        </View>
+
+        <View :if="doctor()" class="flex-col gap-[8px] p-[16px] border rounded-[12px]" style="background-color: controlBackground; border-color: separator">
+          <View class="flex-row items-center justify-between py-[4px]">
+            <Text class="text-[12px]" style="color: secondaryLabel" :text="'Bun Runtime'" />
+            <Text class="font-mono font-semibold text-[12px]" style="color: label" :text="doctor()!.bun + ' (' + doctor()!.platform + '/' + doctor()!.arch + ')'" />
+          </View>
+          <View class="flex-row items-center justify-between py-[4px]">
+            <Text class="text-[12px]" style="color: secondaryLabel" :text="'Chromium (Dusk Browser)'" />
+            <Text class="font-mono text-[12px]" :style="doctor()!.chrome ? 'color: #059669' : 'color: secondaryLabel'" :text="doctor()!.chrome || 'Not detected'" />
+          </View>
+          <View class="flex-row items-center justify-between py-[4px]">
+            <Text class="text-[12px]" style="color: secondaryLabel" :text="'Firefox (BiDi)'" />
+            <Text class="font-mono text-[12px]" :style="doctor()!.firefox ? 'color: #059669' : 'color: secondaryLabel'" :text="doctor()!.firefox || 'Not detected'" />
+          </View>
+          <View class="flex-row items-center justify-between py-[4px]">
+            <Text class="text-[12px]" style="color: secondaryLabel" :text="'Ecosystem Integration'" />
+            <Text class="font-medium text-[12px]" style="color: label" :text="(doctor()!.hasStx ? 'stx ✓  ' : '') + (doctor()!.hasCraft ? 'Craft ✓  ' : '') + (doctor()!.hasStacks ? 'Stacks ✓' : 'Standard TS/JS')" />
+          </View>
+          <View class="flex-row items-center justify-between py-[4px]">
+            <Text class="text-[12px]" style="color: secondaryLabel" :text="'besting.config.ts'" />
+            <Text class="font-semibold text-[12px]" :style="doctor()!.hasConfig ? 'color: #059669' : 'color: secondaryLabel'" :text="doctor()!.hasConfig ? 'Configured' : 'Zero-config defaults'" />
+          </View>
+        </View>
+
+        <View class="flex-col gap-[4px] p-[16px] border rounded-[12px]" style="background-color: controlBackground; border-color: separator">
+          <Text class="font-semibold text-[13px]" style="color: label" :text="'Besting Native Desktop'" />
+          <Text class="text-[12px]" style="color: secondaryLabel" :text="'Pure native AppKit + zig-js desktop app compiled via stx & Craft (zero WebView / zero WebKit).'" />
+        </View>
+      </View>
+    </View>
+  </ScrollView>
+</View>

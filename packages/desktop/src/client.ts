@@ -370,6 +370,22 @@ export function shortenPath(fullPath: string): string {
   return fullPath.replace(/^\/Users\/[^/]+/, '~')
 }
 
+export function readEventText(event: unknown): string {
+  if (typeof event === 'string')
+    return event
+  if (!event || typeof event !== 'object')
+    return ''
+  const record = event as Record<string, unknown>
+  if (typeof record.text === 'string')
+    return record.text
+  if (typeof record.value === 'string')
+    return record.value
+  const target = record.target as Record<string, unknown> | undefined
+  if (target && typeof target.value === 'string')
+    return target.value
+  return ''
+}
+
 export function buildTestAiFixPrompt(workspaceName: string, row: TestFileRowDto): string {
   const output = (row.stderr || row.stdout || '').trim().slice(0, 3500)
   return [

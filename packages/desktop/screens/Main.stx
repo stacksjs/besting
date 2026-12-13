@@ -1,0 +1,1388 @@
+<script client>
+import type {
+  DesktopSettingsDto,
+  MutantOutcomeDto,
+  MutationSummaryDto,
+  SuiteAuditDto,
+  TestFileRowDto,
+  WorkspaceStateDto,
+  WorkspaceSummaryDto,
+} from '../src/client'
+import {
+  apiGet,
+  apiPost,
+  buildMutantAiFixPrompt,
+  buildTestAiFixPrompt,
+  computeAuditIssueCount,
+  computePassRate,
+  copyToClipboard,
+  formatDuration,
+  formatRelativeTime,
+  notifyOtherWindows,
+  onDesktopCommand,
+  onDesktopMessage,
+  openNativeSettingsWindow,
+  readEventText,
+  setNativeAppMenus,
+  shortenPath,
+} from '../src/client'
+
+type Section = 'overview' | 'tests' | 'mutations' | 'audit'
+type TestFilter = 'all' | 'failed' | 'passed' | 'flaky' | 'slow'
+type TestSort = 'status' | 'slowest' | 'name'
+type MutantFilter = 'survived' | 'all' | 'killed'
+
+interface SectionTheme {
+  canvasFrom: string
+  canvasVia: string
+  canvasTo: string
+  accent: string
+  badgeText: string
+}
+
+const SECTION_THEMES: Record<Section, SectionTheme> = {
+  overview: {
+    canvasFrom: '#059669',
+    canvasVia: '#065f46',
+    canvasTo: '#022c22',
+    accent: '#10b981',
+    badgeText: '#065f46',
+  },
+  tests: {
+    canvasFrom: '#0284c7',
+    canvasVia: '#075985',
+    canvasTo: '#082f49',
+    accent: '#0ea5e9',
+    badgeText: '#075985',
+  },
+  mutations: {
+    canvasFrom: '#7c3aed',
+    canvasVia: '#5b21b6',
+    canvasTo: '#2e1065',
+    accent: '#8b5cf6',
+    badgeText: '#5b21b6',
+  },
+  audit: {
+    canvasFrom: '#d97706',
+    canvasVia: '#92400e',
+    canvasTo: '#451a03',
+    accent: '#f59e0b',
+    badgeText: '#92400e',
+  },
+}
+
+const activeSection = state<Section>('overview')
+const activeTheme = derived(() => SECTION_THEMES[activeSection()])
+const rootCanvasStyle = derived(() => {
+  const t = activeTheme()
+  return `gradient-direction: to-br; gradient-from: ${t.canvasFrom}; gradient-via: ${t.canvasVia}; gradient-to: ${t.canvasTo}`
+})
+
+const workspaces = state<WorkspaceSummaryDto[]>([])
+const activeWorkspacePath = state('')
+const settings = state<DesktopSettingsDto | null>(null)
+const workspaceState = state<WorkspaceStateDto | null>(null)
+
+const loading = state(false)
+const busyLabel = state('')
+const errorText = state('')
+const toastText = state('')
+const clearToast = useTimeout(() => toastText.set(''), 2600)
+clearToast.stop()
+
+const switcherOpen = state(false)
+const workspaceSearch = state('')
+
+const testFilter = state<TestFilter>('all')
+const testSort = state<TestSort>('status')
+const testSearch = state('')
+const selectedTestFile = state<string>('')
+
+const mutantFilter = state<MutantFilter>('survived')
+const selectedMutantId = state<string>('')
+const selectedMutationSource = state<string>('')
+
+function flashToast(message: string): void {
+  toastText.set(message)
+  clearToast.start()
+}
+
+const currentWorkspace = derived(() => {
+  const st = workspaceState()
+  if (st)
+    return st.workspace
+  const active = activeWorkspacePath()
+  return workspaces().find(w => w.path === active) ?? workspaces()[0] ?? null
+})
+
+const workspaceName = derived(() => currentWorkspace()?.name || 'Besting Workspace')
+const workspaceShortPath = derived(() => {
+  const p = currentWorkspace()?.path || activeWorkspacePath()
+  return p ? shortenPath(p) : 'Local workspace'
+})
+
+const filteredWorkspaces = derived(() => {
+  const q = workspaceSearch().trim().toLowerCase()
+  const list = workspaces()
+  if (!q)
+    return list
+  return list.filter(w => `${w.name} ${w.path}`.toLowerCase().includes(q))
+})
+
+const testFiles = derived<TestFileRowDto[]>(() => workspaceState()?.testFiles ?? [])
+const auditReport = derived<SuiteAuditDto | null>(() => workspaceState()?.audit ?? null)
+const mutationSummary = derived<MutationSummaryDto | null>(() => workspaceState()?.lastMutation ?? null)
+const doctorReport = derived(() => workspaceState()?.doctor ?? null)
+const gitChangedSources = derived<string[]>(() => workspaceState()?.gitChangedSources ?? [])
+
+const testCounts = derived(() => {
+  const files = testFiles()
+  let passed = 0
+  let failed = 0
+  let flaky = 0
+  let unrun = 0
+  let totalDuration = 0
+  for (const f of files) {
+    totalDuration += f.durationMs || 0
+    if (f.status === 'failed')
+      failed++
+    else if (f.status === 'flaky')
+      flaky++
+    else if (f.status === 'passed')
+      passed++
+    else
+      unrun++
+  }
+  return { total: files.length, passed, failed, flaky, unrun, totalDuration }
+})
+
+const passRate = derived(() => computePassRate(testFiles()))
+const healthHeadline = derived(() => {
+  if (testCounts().failed > 0)
+    return 'FAILURES DETECTED'
+  if (testCounts().flaky > 0)
+    return 'FLAKY TESTS'
+  if (testCounts().passed > 0)
+    return 'ALL GREEN'
+  return 'READY TO VERIFY'
+})
+
+const auditIssueCount = derived(() => computeAuditIssueCount(auditReport()))
+
+const filteredTestFiles = derived(() => {
+  const filter = testFilter()
+  const sort = testSort()
+  const q = testSearch().trim().toLowerCase()
+
+  const filtered = testFiles().filter((row) => {
+    if (filter === 'failed' && row.status !== 'failed')
+      return false
+    if (filter === 'passed' && row.status !== 'passed')
+      return false
+    if (filter === 'flaky' && row.status !== 'flaky' && row.flakeCount === 0)
+      return false
+    if (filter === 'slow' && row.durationMs < 250)
+      return false
+    if (q && !row.file.toLowerCase().includes(q))
+      return false
+    return true
+  })
+
+  const statusOrder: Record<TestFileRowDto['status'], number> = {
+    failed: 0,
+    flaky: 1,
+    passed: 2,
+    unrun: 3,
+  }
+
+  return [...filtered].sort((a, b) => {
+    if (sort === 'slowest')
+      return (b.durationMs || 0) - (a.durationMs || 0)
+    if (sort === 'name')
+      return a.file.localeCompare(b.file)
+    const diff = statusOrder[a.status] - statusOrder[b.status]
+    if (diff !== 0)
+      return diff
+    return (b.durationMs || 0) - (a.durationMs || 0)
+  })
+})
+
+const activeTestRow = derived<TestFileRowDto | null>(() => {
+  const list = filteredTestFiles()
+  const picked = selectedTestFile()
+  if (picked) {
+    const exact = testFiles().find(r => r.file === picked)
+    if (exact)
+      return exact
+  }
+  return list[0] ?? testFiles()[0] ?? null
+})
+
+const spotlightTests = derived(() => {
+  const all = testFiles()
+  const failing = all.filter(f => f.status === 'failed')
+  if (failing.length > 0)
+    return failing.slice(0, 6)
+  return [...all].sort((a, b) => (b.durationMs || 0) - (a.durationMs || 0)).slice(0, 6)
+})
+
+const filteredMutants = derived<MutantOutcomeDto[]>(() => {
+  const summary = mutationSummary()
+  if (!summary)
+    return []
+  const f = mutantFilter()
+  return summary.outcomes.filter((o) => {
+    if (f === 'survived')
+      return o.status === 'survived'
+    if (f === 'killed')
+      return o.status === 'killed' || o.status === 'timeout'
+    return true
+  })
+})
+
+const activeMutant = derived<MutantOutcomeDto | null>(() => {
+  const list = filteredMutants()
+  const picked = selectedMutantId()
+  if (picked) {
+    const found = list.find(o => o.mutant.id === picked)
+    if (found)
+      return found
+  }
+  return list[0] ?? null
+})
+
+const slowestAuditRows = derived(() => {
+  const rows = auditReport()?.slowestFiles ?? []
+  const max = Math.max(1, rows[0]?.durationMs ?? 1)
+  return rows.slice(0, 8).map(r => ({
+    ...r,
+    pct: Math.max(10, Math.round((r.durationMs / max) * 100)),
+  }))
+})
+
+const sectionTitle = derived(() => {
+  const s = activeSection()
+  if (s === 'tests')
+    return 'Tests'
+  if (s === 'mutations')
+    return 'Mutation Testing'
+  if (s === 'audit')
+    return 'Suite Audit & Health'
+  return 'Overview'
+})
+
+const sortLabel = derived(() => {
+  const s = testSort()
+  if (s === 'slowest')
+    return 'Sort: Slowest'
+  if (s === 'name')
+    return 'Sort: Name'
+  return 'Sort: Status'
+})
+
+function cycleTestSort(): void {
+  const s = testSort()
+  if (s === 'status')
+    testSort.set('slowest')
+  else if (s === 'slowest')
+    testSort.set('name')
+  else
+    testSort.set('status')
+}
+
+function statusDotColor(status: TestFileRowDto['status']): string {
+  if (status === 'failed')
+    return '#ef4444'
+  if (status === 'flaky')
+    return '#f59e0b'
+  if (status === 'passed')
+    return '#10b981'
+  return '#94a3b8'
+}
+
+function statusBadgeText(status: TestFileRowDto['status']): string {
+  if (status === 'failed')
+    return 'FAILED'
+  if (status === 'flaky')
+    return 'FLAKY'
+  if (status === 'passed')
+    return 'PASSED'
+  return 'NOT RUN'
+}
+
+function toggleSwitcher(): void {
+  const next = !switcherOpen()
+  switcherOpen.set(next)
+  if (!next)
+    workspaceSearch.set('')
+}
+
+function navigateTo(section: Section): void {
+  switcherOpen.set(false)
+  activeSection.set(section)
+}
+
+async function loadWorkspacesAndState(rescan = false): Promise<void> {
+  loading.set(true)
+  errorText.set('')
+  try {
+    const wsRes = rescan
+      ? await apiPost<{ workspaces: WorkspaceSummaryDto[], activeWorkspace: string, settings: DesktopSettingsDto }>('/api/workspaces/scan')
+      : await apiGet<{ workspaces: WorkspaceSummaryDto[], activeWorkspace: string, settings: DesktopSettingsDto }>('/api/workspaces')
+    workspaces.set(wsRes.workspaces)
+    activeWorkspacePath.set(wsRes.activeWorkspace)
+    settings.set(wsRes.settings)
+
+    const st = await apiGet<WorkspaceStateDto>(`/api/state?workspace=${encodeURIComponent(wsRes.activeWorkspace)}`)
+    workspaceState.set(st)
+    if (!selectedMutationSource() && st.gitChangedSources.length > 0)
+      selectedMutationSource.set(st.gitChangedSources[0] ?? '')
+  }
+  catch (err) {
+    errorText.set(err instanceof Error ? err.message : 'Failed to connect to local Besting agent.')
+  }
+  finally {
+    loading.set(false)
+  }
+}
+
+async function refreshState(): Promise<void> {
+  const ws = activeWorkspacePath()
+  if (!ws) {
+    await loadWorkspacesAndState(false)
+    return
+  }
+  loading.set(true)
+  errorText.set('')
+  try {
+    const st = await apiGet<WorkspaceStateDto>(`/api/state?workspace=${encodeURIComponent(ws)}`)
+    workspaceState.set(st)
+  }
+  catch (err) {
+    errorText.set(err instanceof Error ? err.message : 'Could not refresh workspace state.')
+  }
+  finally {
+    loading.set(false)
+  }
+}
+
+async function chooseWorkspace(targetPath: string): Promise<void> {
+  switcherOpen.set(false)
+  workspaceSearch.set('')
+  loading.set(true)
+  errorText.set('')
+  try {
+    const res = await apiPost<{
+      workspaces: WorkspaceSummaryDto[]
+      activeWorkspace: string
+      state: WorkspaceStateDto
+    }>('/api/workspaces/select', { path: targetPath })
+    workspaces.set(res.workspaces)
+    activeWorkspacePath.set(res.activeWorkspace)
+    workspaceState.set(res.state)
+    selectedTestFile.set('')
+    selectedMutantId.set('')
+    selectedMutationSource.set(res.state.gitChangedSources[0] ?? '')
+    notifyOtherWindows({ type: 'besting:sync', reason: 'workspace' })
+    flashToast(`Switched to ${res.state.workspace.name}`)
+  }
+  catch (err) {
+    errorText.set(err instanceof Error ? err.message : 'Could not switch workspace.')
+  }
+  finally {
+    loading.set(false)
+  }
+}
+
+async function runSuite(options: { patterns?: string[], changed?: boolean, failedOnly?: boolean } = {}): Promise<void> {
+  if (busyLabel())
+    return
+  const ws = activeWorkspacePath()
+  if (!ws)
+    return
+  busyLabel.set(
+    options.patterns && options.patterns.length === 1
+      ? `Running ${options.patterns[0]}...`
+      : (options.changed ? 'Running changed tests...' : (options.failedOnly ? 'Re-running failures...' : 'Running test suite...')),
+  )
+  errorText.set('')
+  try {
+    const res = await apiPost<{
+      summary: { passed: boolean, passedFiles: number, failedFiles: number, totalFiles: number, durationMs: number }
+      state: WorkspaceStateDto
+    }>('/api/run', {
+      workspace: ws,
+      ...options,
+    })
+    workspaceState.set(res.state)
+    if (options.patterns && options.patterns.length === 1)
+      selectedTestFile.set(options.patterns[0] ?? '')
+    const s = res.summary
+    flashToast(
+      s.passed
+        ? `Passed ${s.passedFiles}/${s.totalFiles} files in ${formatDuration(s.durationMs)}`
+        : `${s.failedFiles} failed, ${s.passedFiles} passed (${formatDuration(s.durationMs)})`,
+    )
+  }
+  catch (err) {
+    errorText.set(err instanceof Error ? err.message : 'Test run failed.')
+  }
+  finally {
+    busyLabel.set('')
+  }
+}
+
+async function runMutations(fileOverride?: string): Promise<void> {
+  if (busyLabel())
+    return
+  const ws = activeWorkspacePath()
+  if (!ws)
+    return
+  const chosen = fileOverride || selectedMutationSource()
+  busyLabel.set(chosen ? `Mutating ${chosen}...` : 'Running mutation tests...')
+  errorText.set('')
+  try {
+    const res = await apiPost<{
+      summary: MutationSummaryDto
+      files: string[]
+      state: WorkspaceStateDto
+    }>('/api/mutate', {
+      workspace: ws,
+      ...(chosen ? { files: [chosen] } : {}),
+      maxMutantsPerFile: 18,
+    })
+    workspaceState.set(res.state)
+    selectedMutantId.set('')
+    flashToast(`Mutation score: ${res.summary.score.toFixed(1)}% (${res.summary.killed + res.summary.timedOut}/${res.summary.total} killed)`)
+  }
+  catch (err) {
+    errorText.set(err instanceof Error ? err.message : 'Mutation testing failed.')
+  }
+  finally {
+    busyLabel.set('')
+  }
+}
+
+async function refreshAudit(): Promise<void> {
+  if (busyLabel())
+    return
+  const ws = activeWorkspacePath()
+  if (!ws)
+    return
+  busyLabel.set('Auditing test suite...')
+  errorText.set('')
+  try {
+    const res = await apiPost<{ audit: SuiteAuditDto, state: WorkspaceStateDto }>('/api/audit', { workspace: ws })
+    workspaceState.set(res.state)
+    flashToast(`Audited ${res.audit.scannedFiles} files (${res.audit.totalTests} tests)`)
+  }
+  catch (err) {
+    errorText.set(err instanceof Error ? err.message : 'Suite audit failed.')
+  }
+  finally {
+    busyLabel.set('')
+  }
+}
+
+async function pruneOrphans(): Promise<void> {
+  if (busyLabel())
+    return
+  const ws = activeWorkspacePath()
+  if (!ws)
+    return
+  busyLabel.set('Pruning orphan snapshots...')
+  errorText.set('')
+  try {
+    const res = await apiPost<{ pruned: string[], state: WorkspaceStateDto }>('/api/snapshots/prune', { workspace: ws })
+    workspaceState.set(res.state)
+    flashToast(`Pruned ${res.pruned.length} orphan snapshot${res.pruned.length === 1 ? '' : 's'}`)
+  }
+  catch (err) {
+    errorText.set(err instanceof Error ? err.message : 'Could not prune orphan snapshots.')
+  }
+  finally {
+    busyLabel.set('')
+  }
+}
+
+async function scaffoldConfig(): Promise<void> {
+  const ws = activeWorkspacePath()
+  if (!ws)
+    return
+  try {
+    const res = await apiPost<{ created: boolean, configPath: string, state: WorkspaceStateDto }>('/api/init', { workspace: ws })
+    workspaceState.set(res.state)
+    flashToast(res.created ? 'Created besting.config.ts' : 'besting.config.ts already exists')
+  }
+  catch (err) {
+    errorText.set(err instanceof Error ? err.message : 'Could not initialize config.')
+  }
+}
+
+async function openFileInEditor(file: string, line?: number): Promise<void> {
+  const ws = activeWorkspacePath()
+  if (!ws || !file)
+    return
+  try {
+    await apiPost('/api/open-editor', { workspace: ws, file, ...(line ? { line } : {}) })
+    flashToast(`Opened ${file}`)
+  }
+  catch (err) {
+    errorText.set(err instanceof Error ? err.message : 'Could not open editor.')
+  }
+}
+
+async function copySelectedTestAiPrompt(): Promise<void> {
+  const row = activeTestRow()
+  if (!row)
+    return
+  const ok = await copyToClipboard(buildTestAiFixPrompt(workspaceName(), row))
+  flashToast(ok ? 'Copied AI fix prompt to clipboard' : 'Clipboard unavailable')
+}
+
+async function copySelectedMutantAiPrompt(): Promise<void> {
+  const m = activeMutant()
+  if (!m)
+    return
+  const ok = await copyToClipboard(buildMutantAiFixPrompt(workspaceName(), m))
+  flashToast(ok ? 'Copied AI kill prompt to clipboard' : 'Clipboard unavailable')
+}
+
+function inspectTestFile(row: TestFileRowDto): void {
+  selectedTestFile.set(row.file)
+  activeSection.set('tests')
+}
+
+function selectRelativeTest(delta: number): void {
+  const list = filteredTestFiles()
+  if (list.length === 0)
+    return
+  const current = activeTestRow()
+  const idx = current ? list.findIndex(r => r.file === current.file) : -1
+  const nextIdx = idx === -1
+    ? (delta > 0 ? 0 : list.length - 1)
+    : Math.max(0, Math.min(list.length - 1, idx + delta))
+  const next = list[nextIdx]
+  if (next)
+    selectedTestFile.set(next.file)
+}
+
+onMount(() => {
+  setNativeAppMenus([
+    {
+      title: 'Tests',
+      items: [
+        { id: 'run-all', label: 'Run All Tests', shortcut: 'cmd+r', icon: 'play.fill' },
+        { id: 'run-changed', label: 'Run Changed Tests', shortcut: 'cmd+shift+c', icon: 'bolt.fill' },
+        { id: 'run-failed', label: 'Re-run Failed Tests', shortcut: 'cmd+shift+f', icon: 'arrow.counterclockwise' },
+        { id: 'run-selected', label: 'Run Selected File', shortcut: 'cmd+enter', icon: 'play.circle' },
+        { separator: true },
+        { id: 'run-mutations', label: 'Run Mutation Testing', shortcut: 'cmd+shift+m', icon: 'sparkles' },
+        { id: 'run-audit', label: 'Audit Test Suite', shortcut: 'cmd+shift+a', icon: 'stethoscope' },
+        { separator: true },
+        { id: 'open-editor', label: 'Open Selected File in Editor', shortcut: 'cmd+shift+e', icon: 'chevron.left.forwardslash.chevron.right' },
+        { id: 'copy-ai-prompt', label: 'Copy AI Fix Prompt', shortcut: 'cmd+shift+p', icon: 'doc.on.clipboard' },
+      ],
+    },
+    {
+      title: 'Go',
+      items: [
+        { id: 'nav-overview', label: 'Overview', shortcut: 'cmd+1', icon: 'checkmark.shield.fill' },
+        { id: 'nav-tests', label: 'Tests', shortcut: 'cmd+2', icon: 'checklist' },
+        { id: 'nav-mutations', label: 'Mutations', shortcut: 'cmd+3', icon: 'wand.and.stars' },
+        { id: 'nav-audit', label: 'Audit & Health', shortcut: 'cmd+4', icon: 'heart.text.square.fill' },
+        { separator: true },
+        { id: 'switcher', label: 'Switch Workspace...', shortcut: 'cmd+k', icon: 'folder.fill' },
+        { id: 'prev-test', label: 'Previous Test File', shortcut: 'cmd+up', icon: 'chevron.up' },
+        { id: 'next-test', label: 'Next Test File', shortcut: 'cmd+down', icon: 'chevron.down' },
+      ],
+    },
+  ])
+
+  const stopCommands = onDesktopCommand((id) => {
+    if (id === 'settings')
+      openNativeSettingsWindow('workspaces')
+    else if (id === 'switcher')
+      toggleSwitcher()
+    else if (id === 'nav-overview')
+      navigateTo('overview')
+    else if (id === 'nav-tests')
+      navigateTo('tests')
+    else if (id === 'nav-mutations')
+      navigateTo('mutations')
+    else if (id === 'nav-audit')
+      navigateTo('audit')
+    else if (id === 'run-all')
+      void runSuite({})
+    else if (id === 'run-changed')
+      void runSuite({ changed: true })
+    else if (id === 'run-failed')
+      void runSuite({ failedOnly: true })
+    else if (id === 'run-selected') {
+      const row = activeTestRow()
+      if (row)
+        void runSuite({ patterns: [row.file] })
+    }
+    else if (id === 'run-mutations') {
+      navigateTo('mutations')
+      void runMutations()
+    }
+    else if (id === 'run-audit') {
+      navigateTo('audit')
+      void refreshAudit()
+    }
+    else if (id === 'open-editor') {
+      const row = activeTestRow()
+      if (row)
+        void openFileInEditor(row.file)
+    }
+    else if (id === 'copy-ai-prompt') {
+      void copySelectedTestAiPrompt()
+    }
+    else if (id === 'prev-test') {
+      navigateTo('tests')
+      selectRelativeTest(-1)
+    }
+    else if (id === 'next-test') {
+      navigateTo('tests')
+      selectRelativeTest(1)
+    }
+  })
+
+  const stopMessages = onDesktopMessage((msg) => {
+    if (msg.type === 'besting:sync')
+      void loadWorkspacesAndState(false)
+  })
+
+  void loadWorkspacesAndState(false)
+
+  return () => {
+    stopCommands()
+    stopMessages()
+  }
+})
+</script>
+
+<View class="flex-1 flex-row" :style="rootCanvasStyle()" testID="besting-main">
+  <!-- Translucent Multi-Color HQ Sidebar -->
+  <View class="flex-col justify-between shrink-0 pb-[14px] pt-[46px] px-[12px] w-[224px]">
+    <View class="flex-col">
+      <!-- Top-Left Workspace Switcher (⌘K) -->
+      <View class="flex-col mb-[10px]">
+        <Pressable
+          testID="workspace-switcher"
+          class="flex-row gap-[8px] items-center px-[10px] h-[36px] active:bg-[#ffffff36] hover:bg-[#ffffff2b] border rounded-[10px]"
+          style="background-color: #ffffff1c; border-color: #ffffff2e"
+          @click="toggleSwitcher()"
+        >
+          <View class="items-center justify-center h-[20px] w-[20px] rounded-[6px]" style="background-color: #ffffff26">
+            <Icon symbol="folder.fill" class="h-[11px] w-[11px]" style="color: #ffffff" />
+          </View>
+          <Text class="flex-1 font-semibold text-[12px]" style="color: #ffffff" :numberOfLines="1" :text="workspaceName()" />
+          <Text class="font-medium text-[10px]" style="color: #ffffff78" :text="'⌘K'" />
+          <Icon :symbol="switcherOpen() ? 'chevron.up' : 'chevron.up.chevron.down'" class="h-[10px] w-[10px]" style="color: #ffffffbf" />
+        </Pressable>
+
+        <!-- Searchable Workspace Popover -->
+        <View :if="switcherOpen()" testID="workspace-switcher-panel" class="flex-col mt-[6px] p-[8px] border rounded-[12px]" style="background-color: #00000054; border-color: #ffffff30">
+          <View class="flex-row gap-[6px] items-center px-[8px] h-[30px] border rounded-[8px]" style="background-color: #ffffff1a; border-color: #ffffff2e">
+            <Icon symbol="magnifyingglass" class="h-[11px] w-[11px]" style="color: #ffffffb8" />
+            <TextInput
+              testID="workspace-switcher-input"
+              class="flex-1 h-[18px] text-[12px]"
+              style="color: #ffffff"
+              :bordered="false"
+              :autoFocus="true"
+              placeholder="Switch workspace..."
+              :value="workspaceSearch()"
+              @input="workspaceSearch.set(readEventText($event))"
+            />
+            <Pressable :if="workspaceSearch().length > 0" class="items-center justify-center h-[16px] w-[16px] rounded-full" style="background-color: #ffffff28" @click="workspaceSearch.set('')">
+              <Icon symbol="xmark" class="h-[8px] w-[8px]" style="color: #ffffff" />
+            </Pressable>
+          </View>
+
+          <ScrollView class="mt-[6px]" :style="'height: ' + Math.min(200, Math.max(36, filteredWorkspaces().length * 32)) + 'px'">
+            <View class="flex-col gap-[2px]">
+              <Pressable
+                :for="ws in filteredWorkspaces()"
+                :key="ws.id"
+                class="flex-row gap-[8px] items-center px-[8px] h-[30px] hover:bg-[#ffffff20] rounded-[7px]"
+                :style="activeWorkspacePath() === ws.path ? 'background-color: #ffffff28' : 'background-color: transparent'"
+                @click="chooseWorkspace(ws.path)"
+              >
+                <Icon :if="activeWorkspacePath() === ws.path" symbol="checkmark" class="h-[10px] w-[10px]" style="color: #ffffff" />
+                <View :if="activeWorkspacePath() !== ws.path" class="items-center justify-center w-[10px]">
+                  <View class="h-[5px] w-[5px] rounded-full" style="background-color: #ffffff4d" />
+                </View>
+                <Text class="flex-1 font-medium text-[12px]" :style="activeWorkspacePath() === ws.path ? 'color: #ffffff' : 'color: #ffffffd6'" :numberOfLines="1" :text="ws.name" />
+                <Text class="font-semibold text-[9px]" style="color: #ffffff85" :text="ws.testFileCount + ' files'" />
+              </Pressable>
+              <View :if="filteredWorkspaces().length === 0" class="items-center justify-center h-[34px]">
+                <Text class="text-[11px]" style="color: #ffffff99" :text="'No matching workspaces'" />
+              </View>
+            </View>
+          </ScrollView>
+
+          <View class="my-[6px] h-[1px]" style="background-color: #ffffff22" />
+          <Pressable
+            class="flex-row gap-[6px] items-center px-[8px] h-[28px] hover:bg-[#ffffff1c] rounded-[7px]"
+            @click="switcherOpen.set(false); openNativeSettingsWindow('workspaces')"
+          >
+            <Icon symbol="gearshape" class="h-[11px] w-[11px]" style="color: #ffffffb8" />
+            <Text class="font-medium text-[11px]" style="color: #ffffffd6" :text="'Manage Workspaces…'" />
+          </Pressable>
+        </View>
+      </View>
+
+      <!-- Overview Nav (Signature Emerald) -->
+      <Pressable
+        testID="nav-overview"
+        class="flex-row gap-[10px] items-center px-[10px] h-[40px] hover:bg-[#ffffff1c] rounded-[10px]"
+        :style="activeSection() === 'overview' ? 'background-color: #ffffff2e' : 'background-color: transparent'"
+        @click="navigateTo('overview')"
+      >
+        <View class="items-center justify-center h-[28px] w-[28px] bg-gradient-to-br from-[#34d399] to-[#059669] rounded-[8px] shadow-sm">
+          <Icon symbol="checkmark.shield.fill" class="h-[14px] w-[14px]" style="color: #ffffff" />
+        </View>
+        <Text class="flex-1 font-semibold text-[13px]" style="color: #ffffff" :text="'Overview'" />
+        <Text class="font-medium text-[10px]" style="color: #ffffff66" :text="'⌘1'" />
+      </Pressable>
+
+      <View class="mx-[4px] my-[10px] h-[1px]" style="background-color: #ffffff22" />
+
+      <!-- Primary Tool Sections -->
+      <View class="flex-col gap-[3px]">
+        <Pressable
+          testID="nav-tests"
+          class="flex-row gap-[10px] items-center px-[10px] h-[40px] hover:bg-[#ffffff1c] rounded-[10px]"
+          :style="activeSection() === 'tests' ? 'background-color: #ffffff2e' : 'background-color: transparent'"
+          @click="navigateTo('tests')"
+        >
+          <View class="items-center justify-center h-[28px] w-[28px] bg-gradient-to-br from-[#38bdf8] to-[#0284c7] rounded-[8px] shadow-sm">
+            <Icon symbol="checklist" class="h-[14px] w-[14px]" style="color: #ffffff" />
+          </View>
+          <Text class="flex-1 font-medium text-[13px]" style="color: #ffffff" :text="'Tests'" />
+          <View :if="testCounts().failed > 0" class="items-center justify-center px-[6px] h-[20px] min-w-[20px] rounded-full" style="background-color: #ffffff">
+            <Text class="font-bold text-[11px] text-center" :style="'color: ' + activeTheme().badgeText" :text="String(testCounts().failed)" />
+          </View>
+          <Text :if="testCounts().failed === 0" class="font-medium text-[10px]" style="color: #ffffff66" :text="'⌘2'" />
+        </Pressable>
+
+        <Pressable
+          testID="nav-mutations"
+          class="flex-row gap-[10px] items-center px-[10px] h-[40px] hover:bg-[#ffffff1c] rounded-[10px]"
+          :style="activeSection() === 'mutations' ? 'background-color: #ffffff2e' : 'background-color: transparent'"
+          @click="navigateTo('mutations')"
+        >
+          <View class="items-center justify-center h-[28px] w-[28px] bg-gradient-to-br from-[#a78bfa] to-[#7c3aed] rounded-[8px] shadow-sm">
+            <Icon symbol="wand.and.stars" class="h-[14px] w-[14px]" style="color: #ffffff" />
+          </View>
+          <Text class="flex-1 font-medium text-[13px]" style="color: #ffffff" :text="'Mutations'" />
+          <Text class="font-medium text-[10px]" style="color: #ffffff66" :text="'⌘3'" />
+        </Pressable>
+
+        <Pressable
+          testID="nav-audit"
+          class="flex-row gap-[10px] items-center px-[10px] h-[40px] hover:bg-[#ffffff1c] rounded-[10px]"
+          :style="activeSection() === 'audit' ? 'background-color: #ffffff2e' : 'background-color: transparent'"
+          @click="navigateTo('audit')"
+        >
+          <View class="items-center justify-center h-[28px] w-[28px] bg-gradient-to-br from-[#fbbf24] to-[#d97706] rounded-[8px] shadow-sm">
+            <Icon symbol="heart.text.square.fill" class="h-[14px] w-[14px]" style="color: #ffffff" />
+          </View>
+          <Text class="flex-1 font-medium text-[13px]" style="color: #ffffff" :text="'Audit & Health'" />
+          <View :if="auditIssueCount() > 0" class="items-center justify-center px-[6px] h-[20px] min-w-[20px] rounded-full" style="background-color: #ffffff2e">
+            <Text class="font-bold text-[10px] text-center" style="color: #ffffff" :text="String(auditIssueCount())" />
+          </View>
+          <Text :if="auditIssueCount() === 0" class="font-medium text-[10px]" style="color: #ffffff66" :text="'⌘4'" />
+        </Pressable>
+      </View>
+    </View>
+
+    <!-- Sidebar Footer -->
+    <View class="flex-col gap-[8px]">
+      <Pressable
+        testID="nav-settings"
+        class="flex-row gap-[10px] items-center px-[10px] h-[34px] hover:bg-[#ffffff1c] rounded-[9px]"
+        @click="openNativeSettingsWindow('workspaces')"
+      >
+        <View class="items-center justify-center w-[28px]">
+          <Icon symbol="gearshape.fill" class="h-[14px] w-[14px]" style="color: #ffffffc8" />
+        </View>
+        <Text class="flex-1 font-medium text-[13px]" style="color: #ffffffe0" :text="'Settings'" />
+        <Text class="font-medium text-[10px]" style="color: #ffffff78" :text="'⌘,'" />
+      </Pressable>
+
+      <View class="mx-[4px] h-[1px]" style="background-color: #ffffff20" />
+
+      <Pressable
+        class="flex-col gap-[6px] p-[10px] rounded-[12px]"
+        style="background-color: #ffffff18"
+        @click="navigateTo('tests')"
+      >
+        <View class="flex-row gap-[6px] items-center justify-between">
+          <Text class="flex-1 font-semibold text-[11px]" style="color: #ffffff" :numberOfLines="1" :text="workspaceName()" />
+          <Text class="font-semibold text-[10px]" style="color: #ffffffcc" :text="passRate() + '%'" />
+        </View>
+        <View class="overflow-hidden h-[4px] rounded-full" style="background-color: #ffffff26">
+          <View class="h-[4px] rounded-full" :style="'background-color: #ffffff; width: ' + Math.max(8, passRate()) + '%'" />
+        </View>
+        <Text class="text-[10px]" style="color: #ffffffa8" :numberOfLines="1" :text="testCounts().total + ' test files · ' + (busyLabel() || (doctorReport() ? ('Bun ' + doctorReport()!.bun) : 'Ready'))" />
+      </Pressable>
+
+      <View class="flex-row gap-[6px] items-center pt-[2px] px-[8px]">
+        <Icon symbol="terminal.fill" class="h-[10px] w-[10px]" style="color: #ffffff99" />
+        <Text class="flex-1 text-[11px]" style="color: #ffffff99" :numberOfLines="1" :text="workspaceShortPath()" />
+      </View>
+    </View>
+  </View>
+
+  <!-- MODE A: Overview Hub (Full-bleed Emerald Glassmorphic Canvas) -->
+  <View :if="activeSection() === 'overview'" testID="overview-pane" class="flex-1 flex-col min-w-0">
+    <!-- Top Transparent Toolbar -->
+    <View class="flex-row items-center justify-between px-[24px] h-[48px]">
+      <Text class="font-medium text-[12px]" style="color: #ffffffb8" :text="busyLabel() || (workspaceState() ? ('Updated ' + formatRelativeTime(workspaceState()!.updatedAt)) : 'Besting')" />
+      <Text class="font-semibold text-[13px]" style="color: #ffffffeb" :text="'Overview'" />
+      <View class="flex-row gap-[8px] items-center">
+        <Pressable testID="overview-run-changed" class="flex-row gap-[6px] items-center justify-center px-[12px] h-[28px] hover:bg-[#ffffff2c] rounded-full" style="background-color: #ffffff1c" @click="runSuite({ changed: true })">
+          <Icon symbol="bolt.fill" class="h-[11px] w-[11px]" style="color: #ffffff" />
+          <Text class="font-medium text-[12px] text-center" style="color: #ffffff" :text="'Changed'" />
+        </Pressable>
+        <Pressable testID="overview-run-all" class="flex-row gap-[6px] items-center justify-center px-[14px] h-[28px] rounded-full shadow-sm" style="background-color: #ffffff" @click="runSuite({})">
+          <Icon symbol="play.fill" class="h-[11px] w-[11px]" style="color: #065f46" />
+          <Text class="font-bold text-[12px] text-center" style="color: #065f46" :text="busyLabel() ? 'Running...' : 'Run All'" />
+        </Pressable>
+      </View>
+    </View>
+
+    <ScrollView class="flex-1">
+      <View class="flex-col gap-[22px] pb-[32px] pt-[8px] px-[32px]">
+        <!-- Error / Toast Banners -->
+        <View :if="errorText()" class="flex-row items-center justify-between p-[12px] border rounded-[12px]" style="background-color: #00000040; border-color: #fca5a566">
+          <Text class="flex-1 text-[12px]" style="color: #ffffff" :text="errorText()" />
+          <Pressable class="items-center justify-center px-[10px] h-[24px] rounded-full" style="background-color: #ffffff24" @click="errorText.set('')">
+            <Text class="font-semibold text-[11px]" style="color: #ffffff" :text="'Dismiss'" />
+          </Pressable>
+        </View>
+        <View :if="toastText()" class="flex-row gap-[8px] items-center px-[14px] py-[9px] border rounded-[12px]" style="background-color: #ffffff1e; border-color: #ffffff38">
+          <Icon symbol="checkmark.circle.fill" class="h-[13px] w-[13px]" style="color: #6ee7b7" />
+          <Text class="font-medium text-[12px]" style="color: #ffffff" :text="toastText()" />
+        </View>
+
+        <!-- Hero Health Ring Stage -->
+        <View class="flex-col gap-[16px] items-center pt-[6px]">
+          <View class="items-center justify-center h-[126px] w-[126px] border-[4px] rounded-full shadow-lg" style="background-color: #ffffff14; border-color: #ffffff52">
+            <Text class="font-bold text-[34px] text-center" style="color: #ffffff" :text="passRate() + '%'" />
+            <Text class="font-bold text-[9px] text-center" style="color: #a7f3d0" :text="healthHeadline()" />
+          </View>
+          <View class="flex-col gap-[4px] items-center">
+            <Text class="font-bold text-[24px] text-center" style="color: #ffffff" :text="workspaceName()" />
+            <Text class="text-[13px] text-center" style="color: #ffffffbf" :text="testCounts().total + ' test files · ' + (auditReport()?.totalTests ?? 0) + ' tests discovered · ' + formatDuration(testCounts().totalDuration)" />
+          </View>
+          <View class="flex-row gap-[10px] items-center">
+            <Pressable class="flex-row gap-[7px] items-center justify-center px-[18px] h-[36px] rounded-full shadow-md" style="background-color: #ffffff" @click="runSuite({})">
+              <Icon symbol="play.fill" class="h-[12px] w-[12px]" style="color: #065f46" />
+              <Text class="font-bold text-[12px]" style="color: #065f46" :text="'Run Suite (⌘R)'" />
+            </Pressable>
+            <Pressable class="flex-row gap-[7px] items-center justify-center px-[16px] h-[36px] border rounded-full" style="background-color: #ffffff14; border-color: #ffffff38" @click="runSuite({ changed: true })">
+              <Icon symbol="bolt.fill" class="h-[12px] w-[12px]" style="color: #ffffff" />
+              <Text class="font-semibold text-[12px]" style="color: #ffffff" :text="'Run Changed'" />
+            </Pressable>
+            <Pressable class="flex-row gap-[7px] items-center justify-center px-[16px] h-[36px] border rounded-full" style="background-color: #ffffff14; border-color: #ffffff38" @click="navigateTo('audit'); refreshAudit()">
+              <Icon symbol="stethoscope" class="h-[12px] w-[12px]" style="color: #ffffff" />
+              <Text class="font-semibold text-[12px]" style="color: #ffffff" :text="'Audit Suite'" />
+            </Pressable>
+          </View>
+        </View>
+
+        <!-- 2x2 Glass Feature Cards -->
+        <View class="flex-col gap-[12px]">
+          <View class="flex-row gap-[12px]">
+            <Pressable testID="card-tests" class="flex-1 flex-col justify-between p-[18px] border rounded-[18px]" style="background-color: #ffffff14; border-color: #ffffff26" @click="navigateTo('tests')">
+              <View class="flex-row items-center justify-between">
+                <View class="flex-row gap-[8px] items-center">
+                  <View class="items-center justify-center h-[24px] w-[24px] bg-gradient-to-br from-[#38bdf8] to-[#0284c7] rounded-[7px]">
+                    <Icon symbol="checklist" class="h-[12px] w-[12px]" style="color: #ffffff" />
+                  </View>
+                  <Text class="font-semibold text-[13px]" style="color: #ffffff" :text="'Test Suite'" />
+                </View>
+                <View class="items-center justify-center h-[42px] w-[42px] bg-gradient-to-br from-[#38bdf8] to-[#0284c7] rounded-full shadow-md">
+                  <Icon symbol="checkmark.circle.fill" class="h-[19px] w-[19px]" style="color: #ffffff" />
+                </View>
+              </View>
+              <View class="flex-row items-end justify-between pt-[16px]">
+                <View class="flex-col gap-[2px]">
+                  <Text class="font-bold text-[26px]" style="color: #ffffff" :text="testCounts().passed + ' / ' + testCounts().total" />
+                  <Text class="text-[12px]" style="color: #ffffffbf" :text="testCounts().failed + ' failed · ' + testCounts().flaky + ' flaky'" />
+                </View>
+                <View class="items-center justify-center px-[12px] h-[24px] rounded-full" style="background-color: #ffffff22">
+                  <Text class="font-semibold text-[11px]" style="color: #ffffff" :text="'Inspect'" />
+                </View>
+              </View>
+            </Pressable>
+
+            <Pressable testID="card-mutations" class="flex-1 flex-col justify-between p-[18px] border rounded-[18px]" style="background-color: #ffffff14; border-color: #ffffff26" @click="navigateTo('mutations')">
+              <View class="flex-row items-center justify-between">
+                <View class="flex-row gap-[8px] items-center">
+                  <View class="items-center justify-center h-[24px] w-[24px] bg-gradient-to-br from-[#a78bfa] to-[#7c3aed] rounded-[7px]">
+                    <Icon symbol="wand.and.stars" class="h-[12px] w-[12px]" style="color: #ffffff" />
+                  </View>
+                  <Text class="font-semibold text-[13px]" style="color: #ffffff" :text="'Mutation Score'" />
+                </View>
+                <View class="items-center justify-center h-[42px] w-[42px] bg-gradient-to-br from-[#a78bfa] to-[#7c3aed] rounded-full shadow-md">
+                  <Icon symbol="sparkles" class="h-[19px] w-[19px]" style="color: #ffffff" />
+                </View>
+              </View>
+              <View class="flex-row items-end justify-between pt-[16px]">
+                <View class="flex-col gap-[2px]">
+                  <Text class="font-bold text-[26px]" style="color: #ffffff" :text="mutationSummary() ? (mutationSummary()!.score.toFixed(1) + '%') : 'Ready'" />
+                  <Text class="text-[12px]" style="color: #ffffffbf" :text="mutationSummary() ? (mutationSummary()!.killed + ' killed · ' + mutationSummary()!.survived + ' survived') : (gitChangedSources().length + ' source files ready')" />
+                </View>
+                <View class="items-center justify-center px-[12px] h-[24px] rounded-full" style="background-color: #ffffff22">
+                  <Text class="font-semibold text-[11px]" style="color: #ffffff" :text="'Mutate'" />
+                </View>
+              </View>
+            </Pressable>
+          </View>
+
+          <View class="flex-row gap-[12px]">
+            <Pressable testID="card-audit" class="flex-1 flex-col justify-between p-[18px] border rounded-[18px]" style="background-color: #ffffff14; border-color: #ffffff26" @click="navigateTo('audit')">
+              <View class="flex-row items-center justify-between">
+                <View class="flex-row gap-[8px] items-center">
+                  <View class="items-center justify-center h-[24px] w-[24px] bg-gradient-to-br from-[#fbbf24] to-[#d97706] rounded-[7px]">
+                    <Icon symbol="heart.text.square.fill" class="h-[12px] w-[12px]" style="color: #ffffff" />
+                  </View>
+                  <Text class="font-semibold text-[13px]" style="color: #ffffff" :text="'Suite Health'" />
+                </View>
+                <View class="items-center justify-center h-[42px] w-[42px] bg-gradient-to-br from-[#fbbf24] to-[#d97706] rounded-full shadow-md">
+                  <Icon symbol="stethoscope" class="h-[19px] w-[19px]" style="color: #ffffff" />
+                </View>
+              </View>
+              <View class="flex-row items-end justify-between pt-[16px]">
+                <View class="flex-col gap-[2px]">
+                  <Text class="font-bold text-[26px]" style="color: #ffffff" :text="auditIssueCount() === 0 ? 'Clean' : (auditIssueCount() + ' issues')" />
+                  <Text class="text-[12px]" style="color: #ffffffbf" :text="(auditReport()?.orphanSnapshots.length ?? 0) + ' orphan snapshots · ' + (auditReport()?.zeroAssertionTests.length ?? 0) + ' empty tests'" />
+                </View>
+                <View class="items-center justify-center px-[12px] h-[24px] rounded-full" style="background-color: #ffffff22">
+                  <Text class="font-semibold text-[11px]" style="color: #ffffff" :text="'Audit'" />
+                </View>
+              </View>
+            </Pressable>
+
+            <Pressable testID="card-doctor" class="flex-1 flex-col justify-between p-[18px] border rounded-[18px]" style="background-color: #ffffff14; border-color: #ffffff26" @click="openNativeSettingsWindow('doctor')">
+              <View class="flex-row items-center justify-between">
+                <View class="flex-row gap-[8px] items-center">
+                  <View class="items-center justify-center h-[24px] w-[24px] bg-gradient-to-br from-[#34d399] to-[#059669] rounded-[7px]">
+                    <Icon symbol="cpu.fill" class="h-[12px] w-[12px]" style="color: #ffffff" />
+                  </View>
+                  <Text class="font-semibold text-[13px]" style="color: #ffffff" :text="'Environment Doctor'" />
+                </View>
+                <View class="items-center justify-center h-[42px] w-[42px] bg-gradient-to-br from-[#34d399] to-[#059669] rounded-full shadow-md">
+                  <Icon symbol="checkmark.seal.fill" class="h-[19px] w-[19px]" style="color: #ffffff" />
+                </View>
+              </View>
+              <View class="flex-row items-end justify-between pt-[16px]">
+                <View class="flex-col gap-[2px]">
+                  <Text class="font-bold text-[22px]" style="color: #ffffff" :text="doctorReport() ? ('Bun ' + doctorReport()!.bun) : 'Checking...'" />
+                  <Text class="text-[12px]" style="color: #ffffffbf" :text="(doctorReport()?.chrome ? 'Chrome ready' : 'Virtual DOM') + ' · ' + (doctorReport()?.hasConfig ? 'besting.config.ts' : 'Zero-config')" />
+                </View>
+                <View class="items-center justify-center px-[12px] h-[24px] rounded-full" style="background-color: #ffffff22">
+                  <Text class="font-semibold text-[11px]" style="color: #ffffff" :text="'Doctor'" />
+                </View>
+              </View>
+            </Pressable>
+          </View>
+        </View>
+
+        <!-- Spotlight Test Files Glass Panel -->
+        <View class="flex-col gap-[8px] p-[18px] border rounded-[18px]" style="background-color: #ffffff12; border-color: #ffffff24">
+          <View class="flex-row items-center justify-between pb-[4px]">
+            <Text class="font-semibold text-[14px]" style="color: #ffffff" :text="testCounts().failed > 0 ? 'Failing Test Files' : 'Test Suite Spotlight'" />
+            <Pressable class="items-center justify-center px-[12px] h-[24px] rounded-full" style="background-color: #ffffff1a" @click="navigateTo('tests')">
+              <Text class="font-semibold text-[11px]" style="color: #ffffff" :text="'View All (' + testCounts().total + ')'" />
+            </Pressable>
+          </View>
+          <Text :if="spotlightTests().length === 0" class="py-[12px] text-[13px]" style="color: #ffffffa8" :text="'No test files found in this workspace yet.'" />
+          <Pressable
+            :for="row in spotlightTests()"
+            :key="row.file"
+            class="flex-row items-center justify-between px-[10px] py-[9px] hover:bg-[#ffffff14] rounded-[10px]"
+            @click="inspectTestFile(row)"
+          >
+            <View class="flex-1 flex-row gap-[10px] items-center pr-[12px] min-w-0">
+              <View class="shrink-0 h-[8px] w-[8px] rounded-full" :style="'background-color: ' + statusDotColor(row.status)" />
+              <Text class="flex-1 font-medium text-[12px]" style="color: #ffffff" :numberOfLines="1" :text="row.file" />
+            </View>
+            <View class="flex-row gap-[8px] items-center shrink-0">
+              <Text class="font-medium text-[11px]" style="color: #ffffffb8" :text="row.durationMs > 0 ? formatDuration(row.durationMs) : statusBadgeText(row.status)" />
+              <Icon symbol="chevron.right" class="h-[10px] w-[10px]" style="color: #ffffff78" />
+            </View>
+          </Pressable>
+        </View>
+      </View>
+    </ScrollView>
+  </View>
+
+  <!-- MODE B: Floating Inset Rounded Sheet (Tests, Mutations, Audit) -->
+  <View :if="activeSection() !== 'overview'" testID="sheet-pane" class="overflow-hidden flex-1 flex-col m-[8px] ml-0 min-w-0 rounded-[14px] shadow-lg" style="background-color: windowBackground">
+    <!-- Sheet Header Bar -->
+    <View class="flex-row items-center justify-between shrink-0 px-[20px] h-[52px] border-b" style="border-color: separator">
+      <View class="flex-row gap-[8px] items-center">
+        <Text class="text-[13px]" style="color: secondaryLabel" :text="workspaceName()" />
+        <Text class="text-[12px]" style="color: secondaryLabel" :text="'›'" />
+        <Text class="font-semibold text-[13px]" style="color: label" :text="sectionTitle()" />
+      </View>
+      <View class="flex-row gap-[8px] items-center">
+        <Text :if="toastText() || busyLabel()" class="font-medium text-[11px]" :style="'color: ' + activeTheme().accent" :text="busyLabel() || toastText()" />
+        <Pressable class="flex-row gap-[6px] items-center justify-center px-[11px] h-[28px] border rounded-[8px]" style="border-color: separator" @click="refreshState()">
+          <Icon symbol="arrow.clockwise" class="h-[11px] w-[11px]" :style="'color: ' + activeTheme().accent" />
+          <Text class="font-medium text-[12px]" style="color: label" :text="'Refresh'" />
+        </Pressable>
+        <Pressable class="flex-row gap-[6px] items-center justify-center px-[12px] h-[28px] rounded-[8px]" :style="'background-color: ' + activeTheme().accent" @click="runSuite({})">
+          <Icon symbol="play.fill" class="h-[11px] w-[11px]" style="color: #ffffff" />
+          <Text class="font-semibold text-[12px]" style="color: #ffffff" :text="'Run All'" />
+        </Pressable>
+      </View>
+    </View>
+
+    <!-- TESTS SECTION (Cobalt Accent, Draggable Master-Detail SplitView) -->
+    <View :if="activeSection() === 'tests'" testID="tests-section" class="flex-1 flex-col min-h-0">
+      <View class="flex-row gap-[10px] items-center justify-between shrink-0 px-[20px] py-[10px] border-b" style="border-color: separator">
+        <View class="flex-row flex-wrap gap-[6px] items-center">
+          <Pressable testID="filter-all" class="items-center justify-center px-[11px] h-[28px] border rounded-full" :style="testFilter() === 'all' ? 'background-color: #0284c7; border-color: #0284c7' : 'background-color: #80808012; border-color: separator'" @click="testFilter.set('all')">
+            <Text class="font-semibold text-[12px]" :style="testFilter() === 'all' ? 'color: #ffffff' : 'color: label'" :text="'All (' + testCounts().total + ')'" />
+          </Pressable>
+          <Pressable testID="filter-failed" class="items-center justify-center px-[11px] h-[28px] border rounded-full" :style="testFilter() === 'failed' ? 'background-color: #dc2626; border-color: #dc2626' : 'background-color: #80808012; border-color: separator'" @click="testFilter.set('failed')">
+            <Text class="font-semibold text-[12px]" :style="testFilter() === 'failed' ? 'color: #ffffff' : 'color: label'" :text="'Failed (' + testCounts().failed + ')'" />
+          </Pressable>
+          <Pressable testID="filter-passed" class="items-center justify-center px-[11px] h-[28px] border rounded-full" :style="testFilter() === 'passed' ? 'background-color: #059669; border-color: #059669' : 'background-color: #80808012; border-color: separator'" @click="testFilter.set('passed')">
+            <Text class="font-semibold text-[12px]" :style="testFilter() === 'passed' ? 'color: #ffffff' : 'color: label'" :text="'Passed (' + testCounts().passed + ')'" />
+          </Pressable>
+          <Pressable testID="filter-flaky" class="items-center justify-center px-[11px] h-[28px] border rounded-full" :style="testFilter() === 'flaky' ? 'background-color: #d97706; border-color: #d97706' : 'background-color: #80808012; border-color: separator'" @click="testFilter.set('flaky')">
+            <Text class="font-semibold text-[12px]" :style="testFilter() === 'flaky' ? 'color: #ffffff' : 'color: label'" :text="'Flaky (' + testCounts().flaky + ')'" />
+          </Pressable>
+          <Pressable testID="filter-slow" class="items-center justify-center px-[11px] h-[28px] border rounded-full" :style="testFilter() === 'slow' ? 'background-color: #0284c7; border-color: #0284c7' : 'background-color: #80808012; border-color: separator'" @click="testFilter.set('slow')">
+            <Text class="font-semibold text-[12px]" :style="testFilter() === 'slow' ? 'color: #ffffff' : 'color: label'" :text="'Slow (>250ms)'" />
+          </Pressable>
+
+          <View class="mx-[4px] h-[16px] w-[1px]" style="background-color: separator" />
+
+          <Pressable testID="test-sort-toggle" class="items-center justify-center px-[10px] h-[26px] border rounded-[7px]" style="border-color: separator; background-color: controlBackground" @click="cycleTestSort()">
+            <Text class="font-medium text-[11px]" style="color: label" :text="sortLabel()" />
+          </Pressable>
+          <Pressable class="items-center justify-center px-[10px] h-[26px] border rounded-[7px]" style="border-color: separator; background-color: controlBackground" @click="runSuite({ changed: true })">
+            <Text class="font-medium text-[11px]" style="color: label" :text="'Run Changed'" />
+          </Pressable>
+        </View>
+
+        <View class="flex-row gap-[6px] items-center shrink-0 px-[10px] h-[30px] w-[220px] border rounded-[8px]" style="border-color: separator; background-color: controlBackground">
+          <Icon symbol="magnifyingglass" class="h-[12px] w-[12px]" style="color: secondaryLabel" />
+          <TextInput testID="tests-search" class="flex-1 h-[20px] text-[12px]" :bordered="false" placeholder="Filter test files..." :value="testSearch()" @input="testSearch.set(readEventText($event))" />
+          <Pressable :if="testSearch().length > 0" class="items-center justify-center h-[16px] w-[16px] rounded-full" style="background-color: #80808028" @click="testSearch.set('')">
+            <Icon symbol="xmark" class="h-[8px] w-[8px]" style="color: secondaryLabel" />
+          </Pressable>
+        </View>
+      </View>
+
+      <SplitView
+        testID="tests-split"
+        orientation="horizontal"
+        dividerStyle="thin"
+        autosaveName="besting-tests-split"
+        class="flex-1 min-h-0"
+      >
+        <!-- Master Test File List -->
+        <ScrollView minSize="270" class="flex-1">
+          <View class="flex-col gap-[4px] p-[12px]">
+            <View :if="filteredTestFiles().length === 0" class="flex-col gap-[8px] items-center justify-center py-[48px]">
+              <Icon symbol="checkmark.seal.fill" class="h-[28px] w-[28px]" style="color: #0284c7" />
+              <Text class="font-semibold text-[14px] text-center" style="color: label" :text="'No matching test files'" />
+              <Text class="text-[12px] text-center" style="color: secondaryLabel" :text="'Clear your search filter or run the suite to populate results.'" />
+            </View>
+            <Pressable
+              :for="row in filteredTestFiles()"
+              :key="row.file"
+              class="flex-row items-center justify-between px-[12px] py-[9px] hover:bg-[#80808014] rounded-[10px]"
+              :style="activeTestRow()?.file === row.file ? 'background-color: #0284c71e' : 'background-color: transparent'"
+              @click="selectedTestFile.set(row.file)"
+            >
+              <View class="flex-1 flex-row gap-[10px] items-center pr-[10px] min-w-0">
+                <View class="shrink-0 h-[8px] w-[8px] rounded-full" :style="'background-color: ' + statusDotColor(row.status)" />
+                <View class="flex-1 flex-col gap-[2px] min-w-0">
+                  <Text class="font-semibold text-[12px]" style="color: label" :numberOfLines="1" :text="row.file" />
+                  <Text class="text-[11px]" style="color: secondaryLabel" :numberOfLines="1" :text="statusBadgeText(row.status) + (row.flakeCount > 0 ? (' · ' + row.flakeCount + ' flakes') : '')" />
+                </View>
+              </View>
+              <Text class="shrink-0 font-medium text-[11px]" style="color: secondaryLabel" :text="row.durationMs > 0 ? formatDuration(row.durationMs) : '—'" />
+            </Pressable>
+          </View>
+        </ScrollView>
+
+        <!-- Detail Inspector Pane -->
+        <ScrollView minSize="340" class="flex-1">
+          <View :if="!activeTestRow()" class="flex-1 items-center justify-center p-[32px]">
+            <Text class="text-[13px]" style="color: secondaryLabel" :text="'Select a test file to inspect output, rerun, or copy an AI fix prompt.'" />
+          </View>
+          <View :if="activeTestRow()" class="flex-col gap-[16px] p-[20px]">
+            <View class="flex-col gap-[10px]">
+              <View class="flex-row gap-[8px] items-center">
+                <View class="px-[8px] py-[3px] rounded-full" :style="'background-color: ' + statusDotColor(activeTestRow()!.status) + '22'">
+                  <Text class="font-bold text-[10px]" :style="'color: ' + statusDotColor(activeTestRow()!.status)" :text="statusBadgeText(activeTestRow()!.status)" />
+                </View>
+                <Text class="font-medium text-[11px]" style="color: secondaryLabel" :text="activeTestRow()!.durationMs > 0 ? formatDuration(activeTestRow()!.durationMs) : 'Not timed yet'" />
+                <Text :if="activeTestRow()!.exitCode !== null" class="text-[11px]" style="color: secondaryLabel" :text="'Exit ' + activeTestRow()!.exitCode" />
+              </View>
+              <Text class="font-bold text-[16px]" style="color: label" :text="activeTestRow()!.file" />
+              <View class="flex-row flex-wrap gap-[8px] items-center">
+                <Pressable class="flex-row gap-[6px] items-center justify-center px-[12px] h-[30px] rounded-[8px]" style="background-color: #0284c7" @click="runSuite({ patterns: [activeTestRow()!.file] })">
+                  <Icon symbol="play.fill" class="h-[11px] w-[11px]" style="color: #ffffff" />
+                  <Text class="font-semibold text-[12px]" style="color: #ffffff" :text="'Run File'" />
+                </Pressable>
+                <Pressable class="flex-row gap-[6px] items-center justify-center px-[12px] h-[30px] border rounded-[8px]" style="border-color: separator; background-color: controlBackground" @click="openFileInEditor(activeTestRow()!.file)">
+                  <Icon symbol="chevron.left.forwardslash.chevron.right" class="h-[11px] w-[11px]" style="color: label" />
+                  <Text class="font-medium text-[12px]" style="color: label" :text="'Open in Editor'" />
+                </Pressable>
+                <Pressable class="flex-row gap-[6px] items-center justify-center px-[12px] h-[30px] border rounded-[8px]" style="border-color: separator; background-color: controlBackground" @click="copySelectedTestAiPrompt()">
+                  <Icon symbol="sparkles" class="h-[11px] w-[11px]" style="color: #0284c7" />
+                  <Text class="font-medium text-[12px]" style="color: label" :text="'Copy AI Fix Prompt'" />
+                </Pressable>
+              </View>
+            </View>
+
+            <View :if="activeTestRow()!.leakWarning" class="p-[12px] border rounded-[10px]" style="background-color: #f59e0b16; border-color: #f59e0b50">
+              <Text class="font-semibold text-[12px]" style="color: #d97706" :text="activeTestRow()!.leakWarning" />
+            </View>
+
+            <View class="flex-col gap-[8px]">
+              <Text class="font-semibold text-[12px]" style="color: secondaryLabel" :text="'TEST OUTPUT & TRACE'" />
+              <View class="p-[14px] border rounded-[12px]" style="background-color: controlBackground; border-color: separator">
+                <Text
+                  class="font-mono text-[11px]"
+                  style="color: label"
+                  :text="(activeTestRow()!.stderr || activeTestRow()!.stdout || 'No output captured yet. Click Run File to execute this spec in Besting.').trim()"
+                />
+              </View>
+            </View>
+          </View>
+        </ScrollView>
+      </SplitView>
+    </View>
+
+    <!-- MUTATIONS SECTION (Amethyst Violet Accent) -->
+    <View :if="activeSection() === 'mutations'" testID="mutations-section" class="flex-1 flex-col min-h-0">
+      <View class="flex-row gap-[10px] items-center justify-between shrink-0 px-[20px] py-[10px] border-b" style="border-color: separator">
+        <View class="flex-row flex-wrap gap-[6px] items-center">
+          <Pressable class="items-center justify-center px-[11px] h-[28px] border rounded-full" :style="mutantFilter() === 'survived' ? 'background-color: #7c3aed; border-color: #7c3aed' : 'background-color: #80808012; border-color: separator'" @click="mutantFilter.set('survived')">
+            <Text class="font-semibold text-[12px]" :style="mutantFilter() === 'survived' ? 'color: #ffffff' : 'color: label'" :text="'Survived (' + (mutationSummary()?.survived ?? 0) + ')'" />
+          </Pressable>
+          <Pressable class="items-center justify-center px-[11px] h-[28px] border rounded-full" :style="mutantFilter() === 'killed' ? 'background-color: #059669; border-color: #059669' : 'background-color: #80808012; border-color: separator'" @click="mutantFilter.set('killed')">
+            <Text class="font-semibold text-[12px]" :style="mutantFilter() === 'killed' ? 'color: #ffffff' : 'color: label'" :text="'Killed (' + ((mutationSummary()?.killed ?? 0) + (mutationSummary()?.timedOut ?? 0)) + ')'" />
+          </Pressable>
+          <Pressable class="items-center justify-center px-[11px] h-[28px] border rounded-full" :style="mutantFilter() === 'all' ? 'background-color: #7c3aed; border-color: #7c3aed' : 'background-color: #80808012; border-color: separator'" @click="mutantFilter.set('all')">
+            <Text class="font-semibold text-[12px]" :style="mutantFilter() === 'all' ? 'color: #ffffff' : 'color: label'" :text="'All (' + (mutationSummary()?.total ?? 0) + ')'" />
+          </Pressable>
+        </View>
+        <View class="flex-row gap-[8px] items-center">
+          <Pressable class="flex-row gap-[6px] items-center justify-center px-[12px] h-[28px] rounded-[8px]" style="background-color: #7c3aed" @click="runMutations()">
+            <Icon symbol="wand.and.stars" class="h-[11px] w-[11px]" style="color: #ffffff" />
+            <Text class="font-semibold text-[12px]" style="color: #ffffff" :text="selectedMutationSource() ? ('Mutate ' + selectedMutationSource().split('/').pop()) : 'Run Mutations'" />
+          </Pressable>
+        </View>
+      </View>
+
+      <!-- Target Source Chips -->
+      <View :if="gitChangedSources().length > 0" class="flex-row flex-wrap gap-[6px] items-center shrink-0 px-[20px] py-[8px] border-b" style="border-color: separator; background-color: controlBackground">
+        <Text class="font-semibold text-[11px]" style="color: secondaryLabel" :text="'Target:'" />
+        <Pressable
+          :for="src in gitChangedSources().slice(0, 6)"
+          :key="src"
+          class="px-[9px] py-[3px] border rounded-full"
+          :style="selectedMutationSource() === src ? 'background-color: #7c3aed22; border-color: #7c3aed' : 'border-color: separator'"
+          @click="selectedMutationSource.set(src)"
+        >
+          <Text class="font-medium text-[11px]" :style="selectedMutationSource() === src ? 'color: #7c3aed' : 'color: label'" :text="src" />
+        </Pressable>
+      </View>
+
+      <View :if="!mutationSummary()" class="flex-1 flex-col gap-[12px] items-center justify-center p-[36px]">
+        <View class="items-center justify-center h-[64px] w-[64px] bg-gradient-to-br from-[#a78bfa] to-[#7c3aed] rounded-full shadow-md">
+          <Icon symbol="wand.and.stars" class="h-[28px] w-[28px]" style="color: #ffffff" />
+        </View>
+        <Text class="font-bold text-[18px] text-center" style="color: label" :text="'Token-Aware Mutation Testing'" />
+        <Text class="max-w-[420px] text-[13px] text-center" style="color: secondaryLabel" :text="'Pick a source file above and verify that your assertions actually catch real logic regressions.'" />
+        <Pressable class="flex-row gap-[8px] items-center justify-center px-[18px] h-[36px] rounded-full" style="background-color: #7c3aed" @click="runMutations()">
+          <Icon symbol="play.fill" class="h-[12px] w-[12px]" style="color: #ffffff" />
+          <Text class="font-semibold text-[12px]" style="color: #ffffff" :text="'Run Mutation Check'" />
+        </Pressable>
+      </View>
+
+      <SplitView
+        :if="mutationSummary()"
+        testID="mutations-split"
+        orientation="horizontal"
+        dividerStyle="thin"
+        autosaveName="besting-mutations-split"
+        class="flex-1 min-h-0"
+      >
+        <ScrollView minSize="270" class="flex-1">
+          <View class="flex-col gap-[4px] p-[12px]">
+            <View class="flex-row items-center justify-between mb-[6px] p-[12px] border rounded-[12px]" style="background-color: controlBackground; border-color: separator">
+              <View class="flex-col gap-[2px]">
+                <Text class="font-bold text-[22px]" style="color: #7c3aed" :text="mutationSummary()!.score.toFixed(1) + '%'" />
+                <Text class="text-[11px]" style="color: secondaryLabel" :text="'Mutation Score'" />
+              </View>
+              <Text class="font-medium text-[11px]" style="color: secondaryLabel" :text="mutationSummary()!.killed + ' killed · ' + mutationSummary()!.survived + ' survived'" />
+            </View>
+            <View :if="filteredMutants().length === 0" class="items-center justify-center py-[32px]">
+              <Text class="font-semibold text-[13px]" style="color: #059669" :text="'Zero surviving mutants in this filter!'" />
+            </View>
+            <Pressable
+              :for="outcome in filteredMutants()"
+              :key="outcome.mutant.id"
+              class="flex-row items-center justify-between px-[12px] py-[9px] hover:bg-[#80808014] rounded-[10px]"
+              :style="activeMutant()?.mutant.id === outcome.mutant.id ? 'background-color: #7c3aed1e' : 'background-color: transparent'"
+              @click="selectedMutantId.set(outcome.mutant.id)"
+            >
+              <View class="flex-1 flex-row gap-[8px] items-center min-w-0">
+                <View class="shrink-0 h-[8px] w-[8px] rounded-full" :style="outcome.status === 'survived' ? 'background-color: #dc2626' : 'background-color: #10b981'" />
+                <View class="flex-1 flex-col gap-[2px] min-w-0">
+                  <Text class="font-semibold text-[12px]" style="color: label" :numberOfLines="1" :text="outcome.mutant.mutator + ' · L' + outcome.mutant.line" />
+                  <Text class="font-mono text-[11px]" style="color: secondaryLabel" :numberOfLines="1" :text="outcome.mutant.original + '  →  ' + outcome.mutant.replacement" />
+                </View>
+              </View>
+              <Text class="font-semibold text-[10px]" :style="outcome.status === 'survived' ? 'color: #dc2626' : 'color: #059669'" :text="outcome.status.toUpperCase()" />
+            </Pressable>
+          </View>
+        </ScrollView>
+
+        <ScrollView minSize="340" class="flex-1">
+          <View :if="activeMutant()" class="flex-col gap-[16px] p-[20px]">
+            <View class="flex-col gap-[6px]">
+              <Text class="font-bold text-[16px]" style="color: label" :text="activeMutant()!.mutant.mutator" />
+              <Text class="font-mono text-[12px]" style="color: secondaryLabel" :text="activeMutant()!.mutant.file + ':' + activeMutant()!.mutant.line + ':' + activeMutant()!.mutant.column" />
+            </View>
+            <View class="flex-row gap-[8px]">
+              <Pressable class="flex-row gap-[6px] items-center justify-center px-[12px] h-[30px] border rounded-[8px]" style="border-color: separator; background-color: controlBackground" @click="openFileInEditor(activeMutant()!.mutant.file, activeMutant()!.mutant.line)">
+                <Icon symbol="chevron.left.forwardslash.chevron.right" class="h-[11px] w-[11px]" style="color: label" />
+                <Text class="font-medium text-[12px]" style="color: label" :text="'Open Line in Editor'" />
+              </Pressable>
+              <Pressable class="flex-row gap-[6px] items-center justify-center px-[12px] h-[30px] rounded-[8px]" style="background-color: #7c3aed" @click="copySelectedMutantAiPrompt()">
+                <Icon symbol="sparkles" class="h-[11px] w-[11px]" style="color: #ffffff" />
+                <Text class="font-semibold text-[12px]" style="color: #ffffff" :text="'Copy AI Kill Prompt'" />
+              </Pressable>
+            </View>
+            <View class="flex-col gap-[8px] p-[14px] border rounded-[12px]" style="background-color: controlBackground; border-color: separator">
+              <Text class="font-semibold text-[11px]" style="color: secondaryLabel" :text="'MUTATION DIFF'" />
+              <View class="px-[10px] py-[8px] rounded-[8px]" style="background-color: #ef44441a">
+                <Text class="font-mono text-[12px]" style="color: #dc2626" :text="'- ' + activeMutant()!.mutant.original" />
+              </View>
+              <View class="px-[10px] py-[8px] rounded-[8px]" style="background-color: #10b9811a">
+                <Text class="font-mono text-[12px]" style="color: #059669" :text="'+ ' + activeMutant()!.mutant.replacement" />
+              </View>
+            </View>
+          </View>
+        </ScrollView>
+      </SplitView>
+    </View>
+
+    <!-- AUDIT & HEALTH SECTION (Amber Accent) -->
+    <ScrollView :if="activeSection() === 'audit'" testID="audit-section" class="flex-1">
+      <View class="flex-col gap-[18px] p-[22px]">
+        <View class="flex-row items-center justify-between">
+          <View class="flex-col gap-[2px]">
+            <Text class="font-bold text-[18px]" style="color: label" :text="'Suite Health & Diagnostics'" />
+            <Text class="text-[12px]" style="color: secondaryLabel" :text="'Static quality audit, slowest files, flaky leaderboard, and orphan snapshots.'" />
+          </View>
+          <View class="flex-row gap-[8px]">
+            <Pressable :if="(auditReport()?.orphanSnapshots.length ?? 0) > 0" class="flex-row gap-[6px] items-center justify-center px-[12px] h-[30px] rounded-[8px]" style="background-color: #dc2626" @click="pruneOrphans()">
+              <Icon symbol="trash.fill" class="h-[11px] w-[11px]" style="color: #ffffff" />
+              <Text class="font-semibold text-[12px]" style="color: #ffffff" :text="'Prune ' + auditReport()!.orphanSnapshots.length + ' Orphans'" />
+            </Pressable>
+            <Pressable :if="doctorReport() && !doctorReport()!.hasConfig" class="flex-row gap-[6px] items-center justify-center px-[12px] h-[30px] border rounded-[8px]" style="border-color: separator; background-color: controlBackground" @click="scaffoldConfig()">
+              <Icon symbol="doc.badge.plus" class="h-[11px] w-[11px]" style="color: #d97706" />
+              <Text class="font-medium text-[12px]" style="color: label" :text="'Init besting.config.ts'" />
+            </Pressable>
+            <Pressable class="flex-row gap-[6px] items-center justify-center px-[12px] h-[30px] rounded-[8px]" style="background-color: #d97706" @click="refreshAudit()">
+              <Icon symbol="stethoscope" class="h-[11px] w-[11px]" style="color: #ffffff" />
+              <Text class="font-semibold text-[12px]" style="color: #ffffff" :text="'Re-Audit'" />
+            </Pressable>
+          </View>
+        </View>
+
+        <!-- Audit Metric Cards -->
+        <View class="flex-row gap-[12px]">
+          <View class="flex-1 flex-col gap-[4px] p-[14px] border rounded-[12px]" style="background-color: controlBackground; border-color: separator">
+            <Text class="text-[11px]" style="color: secondaryLabel" :text="'Files Scanned'" />
+            <Text class="font-bold text-[22px]" style="color: label" :text="String(auditReport()?.scannedFiles ?? 0)" />
+          </View>
+          <View class="flex-1 flex-col gap-[4px] p-[14px] border rounded-[12px]" style="background-color: controlBackground; border-color: separator">
+            <Text class="text-[11px]" style="color: secondaryLabel" :text="'Total Tests'" />
+            <Text class="font-bold text-[22px]" style="color: label" :text="String(auditReport()?.totalTests ?? 0)" />
+          </View>
+          <View class="flex-1 flex-col gap-[4px] p-[14px] border rounded-[12px]" style="background-color: controlBackground; border-color: separator">
+            <Text class="text-[11px]" style="color: secondaryLabel" :text="'Quality Hazards'" />
+            <Text class="font-bold text-[22px]" :style="auditIssueCount() > 0 ? 'color: #d97706' : 'color: #059669'" :text="String(auditIssueCount())" />
+          </View>
+          <View class="flex-1 flex-col gap-[4px] p-[14px] border rounded-[12px]" style="background-color: controlBackground; border-color: separator">
+            <Text class="text-[11px]" style="color: secondaryLabel" :text="'Orphan Snapshots'" />
+            <Text class="font-bold text-[22px]" style="color: label" :text="String(auditReport()?.orphanSnapshots.length ?? 0)" />
+          </View>
+        </View>
+
+        <!-- Slowest Files Leaderboard -->
+        <View class="flex-col gap-[10px] p-[16px] border rounded-[14px]" style="background-color: controlBackground; border-color: separator">
+          <Text class="font-semibold text-[13px]" style="color: label" :text="'Slowest Test Files'" />
+          <Text :if="slowestAuditRows().length === 0" class="text-[12px]" style="color: secondaryLabel" :text="'Run your test suite once to populate timing telemetry.'" />
+          <View :for="item in slowestAuditRows()" :key="item.file" class="flex-col gap-[4px]">
+            <View class="flex-row items-center justify-between">
+              <Pressable @click="openFileInEditor(item.file)">
+                <Text class="font-medium text-[12px]" style="color: label" :text="item.file" />
+              </Pressable>
+              <Text class="font-semibold text-[11px]" style="color: #d97706" :text="formatDuration(item.durationMs)" />
+            </View>
+            <View class="overflow-hidden h-[5px] rounded-full" style="background-color: #80808020">
+              <View class="h-[5px] rounded-full" :style="'background-color: #d97706; width: ' + item.pct + '%'" />
+            </View>
+          </View>
+        </View>
+
+        <!-- Hygiene Details -->
+        <View class="flex-row gap-[12px]">
+          <View class="flex-1 flex-col gap-[8px] p-[16px] border rounded-[14px]" style="background-color: controlBackground; border-color: separator">
+            <Text class="font-semibold text-[13px]" style="color: label" :text="'Zero-Assertion & .only Hazards'" />
+            <Text
+              :if="(auditReport()?.zeroAssertionTests.length ?? 0) === 0 && (auditReport()?.onlyMarkers.length ?? 0) === 0"
+              class="text-[12px]"
+              style="color: #059669"
+              :text="'No leftover .only markers or zero-assertion tests detected.'"
+            />
+            <Pressable
+              :for="z in (auditReport()?.zeroAssertionTests ?? []).slice(0, 6)"
+              :key="z.file + ':' + z.line"
+              class="flex-row items-center justify-between py-[4px]"
+              @click="openFileInEditor(z.file, z.line)"
+            >
+              <Text class="flex-1 text-[12px]" style="color: label" :numberOfLines="1" :text="z.title" />
+              <Text class="font-mono text-[11px]" style="color: #d97706" :text="z.file + ':' + z.line" />
+            </Pressable>
+          </View>
+
+          <View class="flex-1 flex-col gap-[8px] p-[16px] border rounded-[14px]" style="background-color: controlBackground; border-color: separator">
+            <Text class="font-semibold text-[13px]" style="color: label" :text="'Orphan Snapshots & Markers'" />
+            <Text class="text-[12px]" style="color: secondaryLabel" :text="(auditReport()?.skippedMarkers.length ?? 0) + ' skipped · ' + (auditReport()?.todoMarkers.length ?? 0) + ' todo · ' + (auditReport()?.duplicateTitles.length ?? 0) + ' duplicate titles'" />
+            <Text
+              :if="(auditReport()?.orphanSnapshots.length ?? 0) === 0"
+              class="text-[12px]"
+              style="color: #059669"
+              :text="'All snapshots are referenced by active tests.'"
+            />
+            <View :for="snap in (auditReport()?.orphanSnapshots ?? []).slice(0, 6)" :key="snap" class="py-[3px]">
+              <Text class="font-mono text-[11px]" style="color: #dc2626" :numberOfLines="1" :text="snap" />
+            </View>
+          </View>
+        </View>
+      </View>
+    </ScrollView>
+  </View>
+</View>
