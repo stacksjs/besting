@@ -4,10 +4,13 @@ import type { BestingReporter } from '../src/types'
 import process from 'node:process'
 import { CLI } from '@stacksjs/clapp'
 import { version } from '../package.json'
+import { auditTestSuite, formatAuditReport, pruneOrphanSnapshots } from '../src/audit'
 import { findChrome, findFirefox } from '../src/browser'
 import { downloadChromeForTesting } from '../src/chrome'
+import { assertCoverageThresholds, assertDiffCoverage, parseLcov } from '../src/coverage'
 import { getGitChangedFiles } from '../src/graph'
 import { startUiServer } from '../src/html-report'
+import { startMcpStdioServer } from '../src/mcp'
 import { formatMutationReport, runMutationTesting } from '../src/mutate'
 import { runBesting, runDoctor, runInit, runTypecheck } from '../src/runner'
 import { runStressCommand } from '../src/stress'
@@ -15,6 +18,7 @@ import { runStressCommand } from '../src/stress'
 const cli = new CLI('besting')
 
 interface TestCliOptions {
+  config?: string
   filter?: string
   tag?: string
   project?: string
@@ -32,6 +36,7 @@ interface TestCliOptions {
   timeout?: string | number
   reporter?: BestingReporter
   reportPath?: string
+  traceOut?: string
   changed?: boolean
   since?: string
   failed?: boolean
@@ -43,6 +48,7 @@ interface TestCliOptions {
 
 function attachTestOptions(cmd: ReturnType<CLI['command']>): ReturnType<CLI['command']> {
   return cmd
+    .option('-c, --config <file>', 'Explicit path to besting.config.ts')
     .option('-t, --filter <pattern>', 'Filter tests by name pattern')
     .option('--tag <tags>', 'Run only tests matching comma-separated tags')
     .option('--project <name>', 'Run a named project from besting.config.ts')
@@ -64,13 +70,15 @@ function attachTestOptions(cmd: ReturnType<CLI['command']>): ReturnType<CLI['com
     .option('--seed <n>', 'Deterministic seed for --randomize')
     .option('--repeat <n>', 'Repeat each test N times for flake detection')
     .option('--timeout <ms>', 'Per-test timeout in milliseconds')
-    .option('--reporter <type>', 'Reporter: pretty | json | junit | html | ndjson | github-actions')
+    .option('--reporter <type>', 'Reporter: pretty | json | junit | html | ndjson | github-actions | github-summary')
     .option('--report-path <file>', 'Output path for --reporter html')
+    .option('--trace-out <file>', 'Write Chrome/Perfetto trace JSON to file')
     .option('--verbose', 'Enable verbose logging')
 }
 
 async function handleRunTests(patterns: string[], options: TestCliOptions): Promise<void> {
   const summary = await runBesting({
+    configFile: options.config,
     patterns: Array.isArray(patterns) ? patterns.filter(Boolean) : [],
     filter: options.filter,
     tag: options.tag,
@@ -95,6 +103,7 @@ async function handleRunTests(patterns: string[], options: TestCliOptions): Prom
     timeout: options.timeout !== undefined ? Number(options.timeout) : undefined,
     reporter: options.reporter,
     reportPath: options.reportPath,
+    traceOut: options.traceOut,
     verbose: Boolean(options.verbose),
   })
 
@@ -220,6 +229,59 @@ cli
     console.log('No system Chrome/Chromium or Firefox found.')
     console.log('Run `besting setup-browser --download` to install Chrome for Testing, or use VirtualPage (zero browser download needed).')
     process.exit(1)
+  })
+
+cli
+  .command('audit', 'Audit test suite for zero-assertion tests, .only/.skip/.todo, duplicates & orphan snapshots')
+  .option('--json', 'Output audit report as JSON')
+  .action((options: { json?: boolean }) => {
+    const report = auditTestSuite()
+    if (options.json)
+      console.log(JSON.stringify(report, null, 2))
+    else
+      console.log(formatAuditReport(report))
+  })
+
+cli
+  .command('snapshots', 'Inspect or prune orphaned snapshot files')
+  .option('--prune', 'Delete orphaned snapshot files')
+  .option('--dry-run', 'Show orphaned snapshots without deleting')
+  .action((options: { prune?: boolean, dryRun?: boolean }) => {
+    const orphans = pruneOrphanSnapshots(process.cwd(), !options.prune || Boolean(options.dryRun))
+    if (orphans.length === 0) {
+      console.log('No orphaned snapshots found.')
+      return
+    }
+    const action = options.prune && !options.dryRun ? 'Deleted' : 'Found'
+    console.log(`${action} ${orphans.length} orphaned snapshot(s):`)
+    for (const o of orphans)
+      console.log(`  - ${o}`)
+  })
+
+cli
+  .command('coverage', 'Enforce LCOV coverage thresholds and git diff-coverage')
+  .option('--lcov <file>', 'Path to lcov.info (default: coverage/lcov.info)')
+  .option('--min-lines <pct>', 'Minimum global line coverage percentage')
+  .option('--diff-coverage <pct>', 'Minimum coverage percentage on git-changed lines')
+  .option('--since <ref>', 'Git base ref for --diff-coverage')
+  .action(async (options: { lcov?: string, minLines?: string, diffCoverage?: string, since?: string }) => {
+    const lcovFile = options.lcov ?? 'coverage/lcov.info'
+    if (options.minLines) {
+      const fsMod = await import('node:fs')
+      const totals = parseLcov(fsMod.readFileSync(lcovFile, 'utf8'))
+      assertCoverageThresholds(totals, { lines: Number(options.minLines) })
+      console.log(`Global line coverage passed: ${totals.linesPct}% >= ${options.minLines}%`)
+    }
+    if (options.diffCoverage) {
+      const diffRes = await assertDiffCoverage(lcovFile, Number(options.diffCoverage), { since: options.since })
+      console.log(`Diff coverage passed: ${diffRes.pct}% (${diffRes.coveredLines}/${diffRes.changedExecutableLines})`)
+    }
+  })
+
+cli
+  .command('mcp', 'Start Besting local MCP stdio server for AI coding agents')
+  .action(async () => {
+    await startMcpStdioServer()
   })
 
 cli.command('version', 'Show the version of Besting').action(() => {
