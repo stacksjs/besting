@@ -759,28 +759,30 @@ export class CraftApp implements AsyncDisposable {
     return dir
   }
 
-  async waitForNode(testId: string, options: { windowName?: string, timeout?: number } = {}): Promise<CraftNodeSnapshot> {
+  async waitForNode(testId: string, options: { windowName?: string, timeout?: number, includeOffscreen?: boolean } = {}): Promise<CraftNodeSnapshot> {
     const win = options.windowName ?? 'main'
+    const includeOffscreen = Boolean(options.includeOffscreen)
     await this.waitUntil((s) => {
       const w = s.windows.find(item => item.name === win) ?? s.windows[0]
-      return Boolean(w?.nodes.some(n => n.id === testId && n.visible))
-    }, `node "${testId}" to become visible`, options.timeout ?? this.defaultTimeout)
+      return Boolean(w?.nodes.some(n => n.id === testId && (includeOffscreen || n.visible)))
+    }, `node "${testId}" to become ${includeOffscreen ? 'mounted' : 'visible'}`, options.timeout ?? this.defaultTimeout)
     return this.node(testId, win)!
   }
 
-  async waitForText(text: string, options: { windowName?: string, timeout?: number } = {}): Promise<this> {
+  async waitForText(text: string, options: { windowName?: string, timeout?: number, includeOffscreen?: boolean } = {}): Promise<this> {
     const win = options.windowName ?? 'main'
+    const includeOffscreen = Boolean(options.includeOffscreen)
     const needle = text.toLowerCase()
     await this.waitUntil((s) => {
       const w = s.windows.find(item => item.name === win) ?? s.windows[0]
       if (!w)
         return false
       return w.nodes.some((n) => {
-        if (!n.visible)
+        if (!includeOffscreen && !n.visible)
           return false
         return `${n.value ?? ''} ${n.label ?? ''}`.toLowerCase().includes(needle)
       })
-    }, `visible text containing "${text}"`, options.timeout ?? this.defaultTimeout)
+    }, `${includeOffscreen ? 'mounted' : 'visible'} text containing "${text}"`, options.timeout ?? this.defaultTimeout)
     return this
   }
 
