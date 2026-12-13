@@ -649,7 +649,14 @@ export interface DbHelper {
   connect: (filePath: string, options?: { allowDestructive?: boolean }) => TestDatabase
   disposable: (prefix?: string) => TestDatabase
   sql: (source: string | SqlDriverAdapter | TestDatabase, options?: SqlTestDatabaseOptions) => SqlTestDatabase
+  assertMigrationReversible: (up: MigrationFn, down: MigrationFn) => Promise<void>
+  assertZeroDowntimeSql: (sql: string, options?: { dialect?: SqlDialect }) => void
   faker: (startSeq?: number) => FakeDataHelpers
+}
+
+function readSqliteSchema(database: TestDatabase): string {
+  const rows = database.raw(`SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name`) as Array<{ type: string, name: string, sql: string }>
+  return JSON.stringify(rows)
 }
 
 export const db: DbHelper = {
@@ -663,5 +670,41 @@ export const db: DbHelper = {
   },
   sql: (source: string | SqlDriverAdapter | TestDatabase, options?: SqlTestDatabaseOptions) =>
     new SqlTestDatabase(source, options),
+  async assertMigrationReversible(up: MigrationFn, down: MigrationFn): Promise<void> {
+    using testDb = db.memory()
+    const initialSchema = readSqliteSchema(testDb)
+    await up(testDb)
+    const afterUp = readSqliteSchema(testDb)
+    await down(testDb)
+    const afterDown = readSqliteSchema(testDb)
+    if (afterDown !== initialSchema)
+      throw new Error(`Migration down() did not restore initial schema.\nExpected: ${initialSchema}\nActual:   ${afterDown}`)
+    await up(testDb)
+    const afterReUp = readSqliteSchema(testDb)
+    if (afterReUp !== afterUp)
+      throw new Error(`Migration up() is not idempotently repeatable after down().`)
+  },
+  assertZeroDowntimeSql(sql: string, options: { dialect?: SqlDialect } = {}): void {
+    const hazards: Array<{ label: string, re: RegExp }> = [
+      { label: 'DROP TABLE (destructive table removal)', re: /\bDROP\s+TABLE\b/i },
+      { label: 'DROP COLUMN (breaks running app instances)', re: /\bDROP\s+COLUMN\b/i },
+      { label: 'TRUNCATE TABLE (destructive data wipe)', re: /\bTRUNCATE\s+TABLE\b/i },
+      { label: 'ALTER COLUMN TYPE (acquires ACCESS EXCLUSIVE lock)', re: /\bALTER\s+COLUMN\s+\S+\s+(?:SET\s+DATA\s+)?TYPE\b/i },
+    ]
+    const violations: string[] = []
+    for (const h of hazards) {
+      if (h.re.test(sql))
+        violations.push(h.label)
+    }
+    // ADD COLUMN ... NOT NULL without DEFAULT
+    if (/\bADD\s+(?:COLUMN\s+)?\S+\s+[^;]*\bNOT\s+NULL\b/i.test(sql) && !/\bDEFAULT\b/i.test(sql))
+      violations.push('ADD COLUMN ... NOT NULL without DEFAULT (rewrites table / breaks old writers)')
+    // Postgres CREATE INDEX without CONCURRENTLY
+    if ((options.dialect ?? 'postgres') === 'postgres' && /\bCREATE\s+(?:UNIQUE\s+)?INDEX\b/i.test(sql) && !/\bCONCURRENTLY\b/i.test(sql))
+      violations.push('CREATE INDEX without CONCURRENTLY locks writes on Postgres')
+
+    if (violations.length > 0)
+      throw new Error(`Zero-downtime SQL migration check failed:\n  - ${violations.join('\n  - ')}`)
+  },
   faker: createFakeHelpers,
 }

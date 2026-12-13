@@ -24,9 +24,10 @@ import { browse } from './browser'
 import { cache } from './cache'
 import { command } from './command'
 import { db } from './database'
-import { events } from './event'
+import { dynamodb, type DynamoDbHelper } from './dynamodb'
 import { ai, type AiHelper } from './evals'
-import { mail, notifications, queue, storage } from './fakes'
+import { events } from './event'
+import { chat, mail, notifications, push, queue, redis, search, sms, storage } from './fakes'
 import { lighthouse, type LighthouseHelper } from './lighthouse'
 import { allocatePort, registerTestCleanup, sleep, terminateSubprocess } from './process'
 import { startService, type StartServiceOptions, type TestService } from './service'
@@ -729,6 +730,142 @@ export class FakeHqHandle {
 }
 
 // =============================================================================
+// Wave 3 Stacks 3.0: Multi-Tenancy, Billing Lifecycle, Health & Cloud IaC Guards
+// =============================================================================
+
+export interface TenantCredential {
+  id: string
+  headers?: Record<string, string>
+  token?: string
+}
+
+export interface TenantIsolationOptions {
+  tenantA: TenantCredential
+  tenantB: TenantCredential
+  tenantARoutes: ReadonlyArray<{ method?: string, path: string, body?: unknown }>
+  tenantBRoutes?: ReadonlyArray<{ method?: string, path: string, body?: unknown }>
+}
+
+export type SubscriptionStatus = 'trialing' | 'active' | 'past_due' | 'canceled'
+
+export interface SubscriptionState {
+  id: string
+  customerId: string
+  plan: string
+  priceCents: number
+  status: SubscriptionStatus
+  trialEndsAt?: number
+  graceEndsAt?: number
+  currentPeriodStart: number
+  currentPeriodEnd: number
+  invoices: Array<{ id: string, amountCents: number, status: 'paid' | 'failed', createdAt: number }>
+}
+
+export class FakeBillingLifecycle {
+  private readonly subs = new Map<string, SubscriptionState>()
+  private seq = 1
+
+  subscribe(options: {
+    customerId: string
+    plan: string
+    priceCents: number
+    trialDays?: number
+    periodDays?: number
+  }): SubscriptionState {
+    const now = Date.now()
+    const id = `sub_${this.seq++}`
+    const periodMs = (options.periodDays ?? 30) * 86_400_000
+    const trialEndsAt = options.trialDays ? now + options.trialDays * 86_400_000 : undefined
+    const sub: SubscriptionState = {
+      id,
+      customerId: options.customerId,
+      plan: options.plan,
+      priceCents: options.priceCents,
+      status: trialEndsAt ? 'trialing' : 'active',
+      trialEndsAt,
+      currentPeriodStart: now,
+      currentPeriodEnd: now + periodMs,
+      invoices: trialEndsAt ? [] : [{ id: `in_${this.seq++}`, amountCents: options.priceCents, status: 'paid', createdAt: now }],
+    }
+    this.subs.set(id, sub)
+    return sub
+  }
+
+  refresh(subId: string): SubscriptionState {
+    const sub = this.requireSub(subId)
+    const now = Date.now()
+    if (sub.status === 'trialing' && sub.trialEndsAt !== undefined && now >= sub.trialEndsAt) {
+      sub.status = 'active'
+      sub.invoices.push({ id: `in_${this.seq++}`, amountCents: sub.priceCents, status: 'paid', createdAt: now })
+    }
+    if (sub.status === 'past_due' && sub.graceEndsAt !== undefined && now >= sub.graceEndsAt) {
+      sub.status = 'canceled'
+    }
+    return sub
+  }
+
+  failPayment(subId: string, graceDays: number = 7): SubscriptionState {
+    const sub = this.requireSub(subId)
+    const now = Date.now()
+    sub.status = 'past_due'
+    sub.graceEndsAt = now + graceDays * 86_400_000
+    sub.invoices.push({ id: `in_${this.seq++}`, amountCents: sub.priceCents, status: 'failed', createdAt: now })
+    return sub
+  }
+
+  recoverPayment(subId: string): SubscriptionState {
+    const sub = this.requireSub(subId)
+    const now = Date.now()
+    sub.status = 'active'
+    sub.graceEndsAt = undefined
+    sub.invoices.push({ id: `in_${this.seq++}`, amountCents: sub.priceCents, status: 'paid', createdAt: now })
+    return sub
+  }
+
+  upgradePlan(subId: string, newPlan: string, newPriceCents: number): { sub: SubscriptionState, prorationCents: number } {
+    const sub = this.requireSub(subId)
+    const now = Date.now()
+    const totalMs = Math.max(1, sub.currentPeriodEnd - sub.currentPeriodStart)
+    const remainingRatio = Math.max(0, Math.min(1, (sub.currentPeriodEnd - now) / totalMs))
+    const prorationCents = Math.round((newPriceCents - sub.priceCents) * remainingRatio)
+    sub.plan = newPlan
+    sub.priceCents = newPriceCents
+    if (prorationCents > 0)
+      sub.invoices.push({ id: `in_${this.seq++}`, amountCents: prorationCents, status: 'paid', createdAt: now })
+    return { sub, prorationCents }
+  }
+
+  cancel(subId: string): SubscriptionState {
+    const sub = this.requireSub(subId)
+    sub.status = 'canceled'
+    return sub
+  }
+
+  assertStatus(subId: string, expected: SubscriptionStatus): this {
+    const sub = this.refresh(subId)
+    if (sub.status !== expected)
+      throw new Error(`Expected subscription "${subId}" status "${expected}", got "${sub.status}".`)
+    return this
+  }
+
+  private requireSub(subId: string): SubscriptionState {
+    const sub = this.subs.get(subId)
+    if (!sub)
+      throw new Error(`Unknown fake subscription "${subId}".`)
+    return sub
+  }
+}
+
+export interface DeploySafeDiffOptions {
+  requireRetainTypes?: readonly string[]
+  forbidDestroy?: boolean
+}
+
+export interface StacksDeployHelpers {
+  assertSafeDiff: (templateOrPath: string | Record<string, any>, options?: DeploySafeDiffOptions) => void
+}
+
+// =============================================================================
 // Public `stacks` Testing Driver Facade (Explicit Interface for `isolatedDeclarations`)
 // =============================================================================
 
@@ -750,6 +887,16 @@ export interface StacksDriver {
   flags: FeatureFlagsHelper
   i18n: I18nHelper
   fakeHq: (options?: { token?: string }) => FakeHqHandle
+  dynamodb: DynamoDbHelper
+  sms: typeof sms
+  push: typeof push
+  chat: typeof chat
+  search: typeof search
+  redis: typeof redis
+  billing: { fake: () => FakeBillingLifecycle }
+  assertTenantIsolation: (target: ApiTarget, options: TenantIsolationOptions) => Promise<void>
+  assertHealthEndpoints: (target: ApiTarget, options?: { paths?: readonly string[], maxLatencyMs?: number }) => Promise<void>
+  deploy: StacksDeployHelpers
 }
 
 export const stacks: StacksDriver = {
@@ -948,4 +1095,98 @@ export const stacks: StacksDriver = {
   flags,
   i18n,
   fakeHq: (options?: { token?: string }) => new FakeHqHandle(options),
+  dynamodb,
+  sms,
+  push,
+  chat,
+  search,
+  redis,
+  billing: { fake: () => new FakeBillingLifecycle() },
+
+  async assertTenantIsolation(target: ApiTarget, options: TenantIsolationOptions): Promise<void> {
+    const buildClient = (cred: TenantCredential): HttpTestClient => {
+      let c = http(target)
+      if (cred.token)
+        c = c.withBearer(cred.token)
+      if (cred.headers)
+        c = c.withHeaders(cred.headers)
+      return c
+    }
+
+    const clientA = buildClient(options.tenantA)
+    const clientB = buildClient(options.tenantB)
+
+    const checkRoutes = async (
+      ownerClient: HttpTestClient,
+      intruderClient: HttpTestClient,
+      ownerId: string,
+      intruderId: string,
+      routes: ReadonlyArray<{ method?: string, path: string, body?: unknown }>,
+    ): Promise<void> => {
+      for (const route of routes) {
+        const method = route.method ?? 'GET'
+        const ownerRes = await ownerClient.request(method, route.path, route.body)
+        if (!ownerRes.ok)
+          throw new Error(`Tenant "${ownerId}" could not access own route ${method} ${route.path} (HTTP ${ownerRes.status}).`)
+        const intruderRes = await intruderClient.request(method, route.path, route.body)
+        if (![401, 403, 404].includes(intruderRes.status))
+          throw new Error(`MULTI-TENANT LEAK: Tenant "${intruderId}" accessed Tenant "${ownerId}" route ${method} ${route.path} with HTTP ${intruderRes.status}!`)
+      }
+    }
+
+    await checkRoutes(clientA, clientB, options.tenantA.id, options.tenantB.id, options.tenantARoutes)
+    if (options.tenantBRoutes)
+      await checkRoutes(clientB, clientA, options.tenantB.id, options.tenantA.id, options.tenantBRoutes)
+  },
+
+  async assertHealthEndpoints(
+    target: ApiTarget,
+    options: { paths?: readonly string[], maxLatencyMs?: number } = {},
+  ): Promise<void> {
+    const paths = options.paths ?? ['/health', '/ready', '/live']
+    const maxLatency = options.maxLatencyMs ?? 250
+    for (const p of paths) {
+      const start = performance.now()
+      const res = await http(target).get(p)
+      const elapsed = performance.now() - start
+      if (!res.ok)
+        throw new Error(`Health endpoint ${p} returned HTTP ${res.status}.`)
+      if (elapsed > maxLatency)
+        throw new Error(`Health endpoint ${p} took ${elapsed.toFixed(1)}ms (budget: ${maxLatency}ms).`)
+    }
+  },
+
+  deploy: {
+    assertSafeDiff(templateOrPath: string | Record<string, any>, options: DeploySafeDiffOptions = {}): void {
+      const doc: Record<string, any> = typeof templateOrPath === 'string'
+        ? JSON.parse(fs.readFileSync(path.resolve(templateOrPath), 'utf8')) as Record<string, any>
+        : templateOrPath
+
+      const statefulTypes = new Set(options.requireRetainTypes ?? [
+        'AWS::RDS::DBInstance',
+        'AWS::RDS::DBCluster',
+        'AWS::DynamoDB::Table',
+        'AWS::S3::Bucket',
+      ])
+      const issues: string[] = []
+
+      if (doc.Resources && typeof doc.Resources === 'object') {
+        for (const [logicalId, res] of Object.entries<any>(doc.Resources)) {
+          if (statefulTypes.has(res?.Type) && res?.DeletionPolicy !== 'Retain')
+            issues.push(`Stateful resource "${logicalId}" (${res.Type}) must set DeletionPolicy: "Retain".`)
+        }
+      }
+
+      const changes = Array.isArray(doc.resource_changes) ? doc.resource_changes : (Array.isArray(doc.Changes) ? doc.Changes : [])
+      for (const ch of changes) {
+        const actions: string[] = ch?.change?.actions ?? (ch?.ResourceChange?.Action ? [ch.ResourceChange.Action] : [])
+        const replacement = ch?.ResourceChange?.Replacement === 'True' || ch?.ResourceChange?.Replacement === true
+        if ((options.forbidDestroy !== false) && (actions.includes('delete') || actions.includes('Remove') || replacement))
+          issues.push(`Destructive infrastructure change detected on "${ch.address ?? ch.ResourceChange?.LogicalResourceId ?? 'unknown'}": actions=${JSON.stringify(actions)}`)
+      }
+
+      if (issues.length > 0)
+        throw new Error(`Cloud IaC safety check failed:\n  - ${issues.join('\n  - ')}`)
+    },
+  },
 }

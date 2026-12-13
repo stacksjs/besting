@@ -37,6 +37,7 @@ export * from './service'
 export * from './snapshots'
 export {
   cronMatchesDate,
+  FakeBillingLifecycle,
   FakeHqHandle,
   FeatureFlagsFake,
   flags,
@@ -46,16 +47,22 @@ export {
   StacksApp,
   StacksSchedulerTester,
   StacksWsClient,
+  type DeploySafeDiffOptions,
   type FakeHqRecord,
   type FeatureFlagsHelper,
   type I18nHelper,
   type StacksActionContext,
   type StacksBootHandle,
   type StacksBootOptions,
+  type StacksDeployHelpers,
   type StacksDriver,
   type StacksFakeBundle,
   type StacksFakeKind,
   type StacksServeOptions,
+  type SubscriptionState,
+  type SubscriptionStatus,
+  type TenantCredential,
+  type TenantIsolationOptions,
 } from './stacks'
 export * from './stress'
 export * from './stx'

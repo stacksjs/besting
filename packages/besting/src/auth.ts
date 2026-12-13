@@ -193,6 +193,17 @@ export const passkey: SoftwarePasskeyFactory = {
   },
 }
 
+export interface PolicyMatrixOptions<TResource = unknown> {
+  roles: Record<string, AuthUser | null>
+  resource?: TResource
+  /** Map of action name -> array of role names allowed to perform that action. */
+  expect: Record<string, readonly string[]>
+}
+
+export type PolicyEvaluator<TResource = unknown> =
+  | ((user: AuthUser | null, action: string, resource?: TResource) => boolean | Promise<boolean>)
+  | Record<string, (user: AuthUser | null, resource?: TResource) => boolean | Promise<boolean>>
+
 export interface AuthHelper {
   actingAs: typeof actingAs
   actingAsGuest: typeof actingAsGuest
@@ -201,6 +212,7 @@ export interface AuthHelper {
   createJwt: typeof createTestJwt
   verifyJwt: typeof verifyTestJwt
   passkey: SoftwarePasskeyFactory
+  testPolicyMatrix: <TResource = unknown>(policy: PolicyEvaluator<TResource>, options: PolicyMatrixOptions<TResource>) => Promise<number>
   assertAuthenticated: (guard?: string) => AuthHelper
   assertAuthenticatedAs: (user: Pick<AuthUser, 'id'>) => AuthHelper
   assertGuest: () => AuthHelper
@@ -217,6 +229,35 @@ export const auth: AuthHelper = {
   createJwt: createTestJwt,
   verifyJwt: verifyTestJwt,
   passkey,
+  async testPolicyMatrix<TResource = unknown>(
+    policy: PolicyEvaluator<TResource>,
+    options: PolicyMatrixOptions<TResource>,
+  ): Promise<number> {
+    const failures: string[] = []
+    let checked = 0
+    for (const [action, allowedRoles] of Object.entries(options.expect)) {
+      const allowedSet = new Set(allowedRoles)
+      for (const [roleName, user] of Object.entries(options.roles)) {
+        const expected = allowedSet.has(roleName)
+        let actual: boolean
+        if (typeof policy === 'function') {
+          actual = Boolean(await policy(user, action, options.resource))
+        }
+        else {
+          const fn = policy[action]
+          if (typeof fn !== 'function')
+            throw new Error(`Policy object is missing evaluator for action "${action}".`)
+          actual = Boolean(await fn(user, options.resource))
+        }
+        checked++
+        if (actual !== expected)
+          failures.push(`action="${action}" role="${roleName}": expected ${expected ? 'ALLOW' : 'DENY'}, got ${actual ? 'ALLOW' : 'DENY'}`)
+      }
+    }
+    if (failures.length > 0)
+      throw new Error(`RBAC/ABAC policy matrix failed (${failures.length} mismatch(es)):\n  - ${failures.join('\n  - ')}`)
+    return checked
+  },
   assertAuthenticated(guard?: string) {
     if (!state.user)
       throw new Error('Expected user to be authenticated, but current session is guest.')
