@@ -16,4 +16,5 @@ bin/besting
 pantry
 .besting
 .craft-host-cache
+.stx
 packages/desktop/dist
