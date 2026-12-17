@@ -256,8 +256,8 @@
     "typecheck": "bun --bun tsc --noEmit"
   },
   "dependencies": {
-    "@stacksjs/clapp": "^0.2.0",
-    "bunfig": "^0.15.0",
+    "@stacksjs/clapp": "^0.2.17",
+    "bunfig": "^0.15.21",
     "very-happy-dom": "^0.4.2"
   },
   "devDependencies": {}
