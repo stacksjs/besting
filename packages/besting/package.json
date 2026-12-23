@@ -156,6 +156,10 @@
       "types": "./dist/mutate.d.ts",
       "import": "./dist/src/mutate.js"
     },
+    "./native-frames": {
+      "types": "./dist/native-frames.d.ts",
+      "import": "./dist/src/native-frames.js"
+    },
     "./png": {
       "types": "./dist/png.d.ts",
       "import": "./dist/src/png.js"
